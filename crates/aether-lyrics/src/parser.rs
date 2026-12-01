@@ -263,8 +263,19 @@ pub fn parse_plain_lyrics(text: &str, provider: &str) -> LyricsDocument {
 
 /// Parses LyricsPlus / KPOE v2 JSON payloads (`lyrics` or `lines` arrays, plus embedded TTML).
 pub fn parse_kpoe_json(val: &Value) -> Option<LyricsDocument> {
+    let source_name = val
+        .pointer("/metadata/source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let provider = match source_name {
+        Some(s) if s.eq_ignore_ascii_case("apple") => "Apple Music".to_string(),
+        Some(s) => format!("LyricsPlus ({s})"),
+        None => "LyricsPlus".to_string(),
+    };
+
     if let Some(ttml) = val.get("ttml").and_then(Value::as_str) {
-        if let Ok(doc) = parse_ttml(ttml, "LyricsPlus (Apple TTML)") {
+        if let Ok(doc) = parse_ttml(ttml, &provider) {
             if !doc.lines.is_empty() {
                 return Some(doc);
             }
@@ -378,7 +389,7 @@ pub fn parse_kpoe_json(val: &Value) -> Option<LyricsDocument> {
 
     Some(LyricsDocument {
         sync_level,
-        provider: "LyricsPlus".to_string(),
+        provider,
         lines,
     })
 }

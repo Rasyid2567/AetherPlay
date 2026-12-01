@@ -1,10 +1,10 @@
 use aether_core::Track;
-use aether_lyrics::{LyricLine, LyricsDocument, SyncLevel};
+use aether_lyrics::{LyricLine, LyricWord, LyricsDocument, SyncLevel};
 use iced::gradient::{self, Linear};
 use iced::widget::{
     button, column, container, rich_text, row, scrollable, space, span, stack, text, Id,
 };
-use iced::{Alignment, Background, Color, Degrees, Element, Font, Length};
+use iced::{Alignment, Background, Color, Degrees, Element, Font, Length, Padding};
 
 use crate::message::Message;
 use crate::theme::{self, AetherPalette};
@@ -15,6 +15,7 @@ use crate::ui::{artwork_box, icon, lyrics_shader, Icon};
 pub fn view<'a>(
     track: Option<&Track>,
     lyrics: Option<&'a LyricsDocument>,
+    line_focus: &[f32],
     loading: bool,
     pos_ms: u64,
     anim_time: f32,
@@ -107,6 +108,7 @@ pub fn view<'a>(
     let wide = window_width >= 880.0;
     let lyrics_pane = build_lyrics_pane(
         lyrics,
+        line_focus,
         loading,
         pos_ms,
         anim_time,
@@ -234,6 +236,7 @@ pub fn view<'a>(
 #[allow(clippy::too_many_arguments)]
 fn build_lyrics_pane<'a>(
     lyrics: Option<&'a LyricsDocument>,
+    line_focus: &[f32],
     loading: bool,
     pos_ms: u64,
     anim_time: f32,
@@ -294,32 +297,56 @@ fn build_lyrics_pane<'a>(
 
     if active_idx.is_none() {
         if let Some(p) = interlude {
-            col = col.push(interlude_dots(anim_time, p));
+            col = col.push(interlude_dots(anim_time, p, pal));
         }
     }
 
     for (idx, line) in doc.lines.iter().enumerate() {
         let is_plain = doc.sync_level == SyncLevel::Plain;
         let is_active = !is_plain && active_idx == Some(idx);
+        let focus = if is_plain {
+            0.0
+        } else {
+            line_focus
+                .get(idx)
+                .copied()
+                .unwrap_or(if is_active { 1.0 } else { 0.0 })
+                .clamp(0.0, 1.0)
+        };
 
-        let alpha = if is_plain {
+        let base_alpha = if is_plain {
             0.86
-        } else if is_active {
-            1.0
         } else if let Some(a_idx) = active_idx {
             match idx.abs_diff(a_idx) {
-                1 => 0.42,
-                2 => 0.25,
-                _ => 0.14,
+                0 | 1 => 0.40,
+                2 => 0.24,
+                _ => 0.13,
             }
         } else {
             0.30
         };
+        let depth_alpha = if is_plain {
+            0.86
+        } else {
+            base_alpha + (1.0 - base_alpha) * focus
+        };
+
+        let next_start_ms = doc.lines.get(idx + 1).map(|l| l.start_ms);
+        let base_size = 24.5 + 7.5 * focus;
+        let main_size = if line.is_background {
+            base_size * 0.82
+        } else {
+            base_size
+        };
 
         let line_widget = render_lyric_line(
             line,
+            next_start_ms,
+            is_plain,
             is_active,
-            alpha,
+            focus,
+            depth_alpha,
+            main_size,
             pos_ms,
             romanization,
             bold_font,
@@ -327,10 +354,38 @@ fn build_lyrics_pane<'a>(
             pal,
         );
 
-        let clickable = button(line_widget)
+        let bar_h = (main_size * 1.15 * (0.35 + 0.65 * focus)).max(4.0);
+        let accent_bar = container(space().width(Length::Fixed(3.0)).height(Length::Fixed(bar_h)))
+            .width(Length::Fixed(3.0))
+            .height(Length::Fixed(bar_h))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color {
+                    a: if is_plain { 0.0 } else { 0.85 * focus },
+                    ..pal.accent
+                })),
+                border: iced::Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+
+        let row_body = row![accent_bar, container(line_widget).width(Length::Fill)]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+        let pad_v = 8.0 + 4.0 * focus;
+        let pad_left = 10.0 + 10.0 * focus;
+        let clickable = button(row_body)
             .width(Length::Fill)
-            .padding([8, 14])
-            .style(theme::lyric_line_button())
+            .padding(Padding {
+                top: pad_v,
+                right: 16.0,
+                bottom: pad_v,
+                left: pad_left,
+            })
+            .style(theme::lyric_line_button_focused(pal, focus))
             .on_press_maybe(
                 (!is_plain).then(|| Message::SeekAbsolute(line.start_ms as f64 / 1000.0)),
             );
@@ -339,7 +394,7 @@ fn build_lyrics_pane<'a>(
 
         if is_active {
             if let Some(p) = interlude {
-                col = col.push(interlude_dots(anim_time, p));
+                col = col.push(interlude_dots(anim_time, p, pal));
             }
         }
     }
@@ -394,49 +449,48 @@ fn build_lyrics_pane<'a>(
 #[allow(clippy::too_many_arguments)]
 fn render_lyric_line<'a>(
     line: &'a LyricLine,
+    next_start_ms: Option<u64>,
+    is_plain: bool,
     is_active: bool,
-    alpha: f32,
+    focus: f32,
+    depth_alpha: f32,
+    main_size: f32,
     pos_ms: u64,
     romanization: bool,
     bold_font: Font,
     semibold_font: Font,
     pal: AetherPalette,
 ) -> Element<'a, Message> {
-    let mut main_size = if is_active { 31.0 } else { 25.0 };
-    if line.is_background {
-        main_size *= 0.82;
-    }
+    let primary: Element<'a, Message> = if !is_plain && (is_active || focus > 0.08) {
+        let font = if is_active || focus > 0.5 {
+            bold_font
+        } else {
+            semibold_font
+        };
+        let synthesized;
+        let words: &[LyricWord] = if !line.words.is_empty() {
+            &line.words
+        } else {
+            synthesized = synthesize_line_words(line, next_start_ms);
+            &synthesized
+        };
 
-    let primary: Element<'a, Message> = if is_active && !line.words.is_empty() {
-        let spans: Vec<_> = line
-            .words
-            .iter()
-            .map(|w| {
-                let color = if pos_ms >= w.end_ms {
-                    Color::WHITE
-                } else if pos_ms >= w.start_ms {
-                    let dur = (w.end_ms.saturating_sub(w.start_ms)).max(1) as f32;
-                    let t = ((pos_ms - w.start_ms) as f32 / dur).clamp(0.0, 1.0);
-                    let glow = 0.50 + 0.50 * t;
-                    Color::from_rgba(
-                        (pal.accent.r * 0.25 + 0.75).min(1.0),
-                        (pal.accent.g * 0.25 + 0.75).min(1.0),
-                        (pal.accent.b * 0.25 + 0.75).min(1.0),
-                        glow,
-                    )
-                } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.42)
-                };
-                span::<(), Font>(w.text.as_str())
-                    .color(color)
-                    .font(bold_font)
-            })
-            .collect();
-
-        rich_text(spans)
-            .size(main_size)
-            .line_height(1.28)
-            .into()
+        if words.is_empty() {
+            let (line_txt, line_shaping) = theme::safe_text(&line.text);
+            text(line_txt)
+                .size(main_size)
+                .line_height(1.28)
+                .font(font)
+                .shaping(line_shaping)
+                .color(Color::from_rgba(1.0, 1.0, 1.0, depth_alpha))
+                .into()
+        } else {
+            let spans = build_liquid_karaoke_spans(words, pos_ms, focus, depth_alpha, font, pal);
+            rich_text(spans)
+                .size(main_size)
+                .line_height(1.28)
+                .into()
+        }
     } else {
         let (line_txt, line_shaping) = theme::safe_text(&line.text);
         text(line_txt)
@@ -444,7 +498,7 @@ fn render_lyric_line<'a>(
             .line_height(1.28)
             .font(if is_active { bold_font } else { semibold_font })
             .shaping(line_shaping)
-            .color(Color::from_rgba(1.0, 1.0, 1.0, alpha))
+            .color(Color::from_rgba(1.0, 1.0, 1.0, depth_alpha))
             .into()
     };
 
@@ -454,10 +508,10 @@ fn render_lyric_line<'a>(
             return column![
                 primary,
                 text(rom_txt)
-                    .size(14)
+                    .size(14.0 + 1.5 * focus)
                     .font(theme::font_medium())
                     .shaping(rom_shaping)
-                    .color(Color::from_rgba(1.0, 1.0, 1.0, (alpha * 0.72).max(0.16))),
+                    .color(Color::from_rgba(1.0, 1.0, 1.0, (depth_alpha * 0.72).max(0.16))),
             ]
             .spacing(4)
             .into();
@@ -467,21 +521,191 @@ fn render_lyric_line<'a>(
     primary
 }
 
-fn interlude_dots<'a>(anim_time: f32, progress: f32) -> Element<'a, Message> {
-    let phase = anim_time * 2.4;
-    let d0 = 0.35 + 0.55 * ((phase).sin() * 0.5 + 0.5);
-    let d1 = 0.35 + 0.55 * ((phase - 0.8).sin() * 0.5 + 0.5);
-    let d2 = 0.35 + 0.55 * ((phase - 1.6).sin() * 0.5 + 0.5);
-    let overall = (0.65 + 0.35 * progress).clamp(0.4, 1.0);
+fn build_liquid_karaoke_spans<'a>(
+    words: &[LyricWord],
+    pos_ms: u64,
+    focus: f32,
+    depth_alpha: f32,
+    font: Font,
+    pal: AetherPalette,
+) -> Vec<iced::widget::text::Span<'a, (), Font>> {
+    let sung_alpha = (0.98 * focus + depth_alpha * (1.0 - focus)).clamp(0.20, 1.0);
+    let unsung_alpha = (0.30 * focus + depth_alpha * (1.0 - focus)).clamp(0.14, 0.55);
+    let sung_color = Color::from_rgba(1.0, 1.0, 1.0, sung_alpha);
+    let unsung_color = Color::from_rgba(1.0, 1.0, 1.0, unsung_alpha);
 
-    container(
-        row![
-            text("●").size(12).color(Color::from_rgba(1.0, 1.0, 1.0, d0 * overall)),
-            text("●").size(12).color(Color::from_rgba(1.0, 1.0, 1.0, d1 * overall)),
-            text("●").size(12).color(Color::from_rgba(1.0, 1.0, 1.0, d2 * overall)),
-        ]
-        .spacing(8),
-    )
-    .padding([6, 14])
-    .into()
+    let mut spans = Vec::with_capacity(words.len() + 6);
+
+    for w in words {
+        let clean = theme::strip_astral_emoji(&w.text);
+        if clean.is_empty() {
+            continue;
+        }
+
+        if pos_ms >= w.end_ms {
+            spans.push(span::<(), Font>(clean).color(sung_color).font(font));
+        } else if pos_ms < w.start_ms {
+            spans.push(span::<(), Font>(clean).color(unsung_color).font(font));
+        } else {
+            // Smooth per-character left-to-right karaoke fill across the active word.
+            let dur = (w.end_ms.saturating_sub(w.start_ms)).max(1) as f32;
+            let raw_t = ((pos_ms - w.start_ms) as f32 / dur).clamp(0.0, 1.0);
+            let eased_t = 1.0 - (1.0 - raw_t) * (1.0 - raw_t);
+
+            let chars: Vec<char> = clean.chars().collect();
+            let cursor = eased_t * (chars.len() as f32 + 1.4) - 0.2;
+
+            let mut sung_prefix = String::new();
+            let mut unsung_suffix = String::new();
+
+            for (i, ch) in chars.iter().enumerate() {
+                let d = cursor - i as f32;
+                if d >= 1.1 {
+                    if unsung_suffix.is_empty() {
+                        sung_prefix.push(*ch);
+                    } else {
+                        let s: String = [*ch].into_iter().collect();
+                        spans.push(span::<(), Font>(s).color(sung_color).font(font));
+                    }
+                } else if d <= -1.1 {
+                    unsung_suffix.push(*ch);
+                } else {
+                    if !sung_prefix.is_empty() {
+                        spans.push(
+                            span::<(), Font>(std::mem::take(&mut sung_prefix))
+                                .color(sung_color)
+                                .font(font),
+                        );
+                    }
+                    let char_t = ((d + 1.1) / 2.2).clamp(0.0, 1.0);
+                    let edge_alpha = unsung_alpha + (sung_alpha - unsung_alpha) * char_t;
+                    let crest = (1.0 - (char_t - 0.5).abs() * 2.0).max(0.0);
+                    let tint = 0.28 * crest * focus;
+                    let c = Color::from_rgba(
+                        1.0 * (1.0 - tint) + pal.accent.r * tint,
+                        1.0 * (1.0 - tint) + pal.accent.g * tint,
+                        1.0 * (1.0 - tint) + pal.accent.b * tint,
+                        edge_alpha,
+                    );
+                    let mut single = String::with_capacity(4);
+                    single.push(*ch);
+                    spans.push(span::<(), Font>(single).color(c).font(font));
+                }
+            }
+
+            if !sung_prefix.is_empty() {
+                spans.push(span::<(), Font>(sung_prefix).color(sung_color).font(font));
+            }
+            if !unsung_suffix.is_empty() {
+                spans.push(span::<(), Font>(unsung_suffix).color(unsung_color).font(font));
+            }
+        }
+    }
+
+    spans
+}
+
+fn synthesize_line_words(line: &LyricLine, next_start_ms: Option<u64>) -> Vec<LyricWord> {
+    let cleaned = theme::strip_astral_emoji(&line.text);
+    if cleaned.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let next_cap = next_start_ms
+        .map(|ns| ns.saturating_sub(120))
+        .unwrap_or(line.end_ms);
+    let end_ms = line.end_ms.min(next_cap).max(line.start_ms + 350);
+    let total_dur = end_ms.saturating_sub(line.start_ms).max(300) as f64;
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut seen_non_space = false;
+    for ch in cleaned.chars() {
+        if ch.is_whitespace() {
+            cur.push(ch);
+        } else {
+            if seen_non_space && cur.ends_with(char::is_whitespace) {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            cur.push(ch);
+            seen_non_space = true;
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+
+    let total_weight: f64 = tokens
+        .iter()
+        .map(|t| (t.trim().chars().count().max(1) as f64) + 0.5)
+        .sum::<f64>()
+        .max(1.0);
+
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut acc = 0.0f64;
+    for tok in tokens {
+        let w = (tok.trim().chars().count().max(1) as f64) + 0.5;
+        let w_start = line.start_ms + ((acc / total_weight) * total_dur).round() as u64;
+        acc += w;
+        let w_end = line.start_ms + ((acc / total_weight) * total_dur).round() as u64;
+        out.push(LyricWord {
+            start_ms: w_start,
+            end_ms: w_end.max(w_start + 80),
+            text: tok,
+        });
+    }
+    out
+}
+
+fn interlude_dots<'a>(anim_time: f32, progress: f32, pal: AetherPalette) -> Element<'a, Message> {
+    let phase = anim_time * 3.4;
+    let progress_clamped = progress.clamp(0.0, 1.0);
+    let accent = pal.accent;
+
+    let mut dots = row![].spacing(10).align_y(Alignment::Center);
+    for idx in 0..3 {
+        let wave = ((phase - idx as f32 * 0.85).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+        let stage = ((progress_clamped * 3.0) - idx as f32).clamp(0.25, 1.0);
+        let diameter = 7.5 + 6.5 * wave * stage;
+        let alpha = (0.35 + 0.60 * stage * (0.65 + 0.35 * wave)).clamp(0.25, 0.96);
+        let dot_color = if progress_clamped > 0.72 {
+            Color::from_rgba(
+                0.85 + accent.r * 0.15,
+                0.85 + accent.g * 0.15,
+                0.85 + accent.b * 0.15,
+                alpha,
+            )
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, alpha)
+        };
+
+        let circle = container(space())
+            .width(Length::Fixed(diameter))
+            .height(Length::Fixed(diameter))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(dot_color)),
+                border: iced::Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+
+        dots = dots.push(
+            container(circle)
+                .width(Length::Fixed(18.0))
+                .height(Length::Fixed(18.0))
+                .center_x(Length::Fixed(18.0))
+                .center_y(Length::Fixed(18.0)),
+        );
+    }
+
+    container(dots)
+        .padding(Padding {
+            top: 8.0,
+            right: 16.0,
+            bottom: 8.0,
+            left: 20.0,
+        })
+        .into()
 }

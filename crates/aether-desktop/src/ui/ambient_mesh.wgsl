@@ -37,15 +37,20 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let p = vec2<f32>((in.uv.x - 0.5) * aspect, in.uv.y - 0.5);
 
     // Four organic drifting mesh centers mimicking Liner Kawarp / Apple Music motion.
-    let c0 = vec2<f32>(sin(t * 0.19) * 0.42, cos(t * 0.13) * 0.34);
-    let c1 = vec2<f32>(cos(t * 0.16 + 1.8) * 0.46, sin(t * 0.21 + 0.7) * 0.38);
-    let c2 = vec2<f32>(sin(t * 0.14 + 3.4) * 0.38, cos(t * 0.18 + 2.5) * 0.40);
-    let c3 = vec2<f32>(cos(t * 0.11 + 4.9) * 0.48, sin(t * 0.15 + 3.9) * 0.32);
+    let rot = sin(t * 0.17) * 0.24;
+    let c = cos(rot);
+    let s = sin(rot);
+    let pr = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c);
 
-    let w0 = exp(-3.2 * dot(p - c0, p - c0));
-    let w1 = exp(-2.9 * dot(p - c1, p - c1));
-    let w2 = exp(-3.4 * dot(p - c2, p - c2));
-    let w3 = exp(-2.7 * dot(p - c3, p - c3));
+    let c0 = vec2<f32>(sin(t * 0.34) * 0.44, cos(t * 0.26) * 0.36);
+    let c1 = vec2<f32>(cos(t * 0.28 + 1.8) * 0.48, sin(t * 0.37 + 0.7) * 0.38);
+    let c2 = vec2<f32>(sin(t * 0.39 + 3.4) * 0.40, cos(t * 0.31 + 2.5) * 0.42);
+    let c3 = vec2<f32>(cos(t * 0.24 + 4.9) * 0.50, sin(t * 0.29 + 3.9) * 0.34);
+
+    let w0 = exp(-3.0 * dot(pr - c0, pr - c0));
+    let w1 = exp(-2.7 * dot(pr - c1, pr - c1));
+    let w2 = exp(-3.2 * dot(pr - c2, pr - c2));
+    let w3 = exp(-2.6 * dot(pr - c3, pr - c3));
 
     let weight_sum = max(w0 + w1 + w2 + w3, 0.0001);
     var col = (
@@ -55,11 +60,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         u.colors[3].rgb * w3
     ) / weight_sum;
 
+    // Gentle sinusoidal breathing luminosity.
+    let breathe = 0.90 + 0.10 * sin(t * 0.9 + length(pr) * 2.0);
+    col *= breathe;
+
     // For calm shell mode (intensity < 0.65), bias color bloom softly from top-left toward obsidian.
     let top_glow = clamp(1.18 - in.uv.y * 1.15, 0.18, 1.0);
     let shell_mix = mix(top_glow, 1.0, smoothstep(0.42, 0.85, intensity));
 
-    let vignette = clamp(1.12 - length(p) * 0.45, 0.45, 1.0);
+    let vignette = clamp(1.12 - length(pr) * 0.45, 0.45, 1.0);
     let base = vec3<f32>(0.031, 0.031, 0.043);
     col = mix(base, col * vignette, intensity * shell_mix);
 

@@ -11,9 +11,10 @@ use crate::model::{LyricLine, LyricsDocument, SyncLevel};
 use crate::parser::{parse_kpoe_json, parse_lrc, parse_plain_lyrics};
 use crate::romanize::romanize_document;
 
-const KPOE_ENDPOINTS: [&str; 2] = [
+const KPOE_ENDPOINTS: [&str; 3] = [
+    "https://lyricsplus.binimum.org/v2/lyrics/get",
     "https://lyricsplus.prjktla.workers.dev/v2/lyrics/get",
-    "https://lyricsplus-seven.vercel.app/v2/lyrics/get",
+    "https://lyrics-plus-backend.vercel.app/v2/lyrics/get",
 ];
 
 #[derive(Debug, Deserialize)]
@@ -42,10 +43,38 @@ impl LyricsService {
         Self { http, db, ytm }
     }
 
-    /// Fetches lyrics via SQLite cache, then LyricsPlus (Syllable/Word), LRCLIB, and YTM fallback.
+    /// Fetches lyrics via SQLite cache (auto-upgrading legacy Line/Plain caches once via LyricsPlus),
+    /// then LyricsPlus (Apple Music Syllable/Word), LRCLIB, and YTM fallback.
     pub async fn fetch_lyrics(&self, track: &Track) -> Result<Option<LyricsDocument>> {
         if let Ok(Some(cached)) = self.db.get_lyrics(&track.video_id) {
             if let Ok(mut doc) = serde_json::from_str::<LyricsDocument>(&cached.payload_json) {
+                let needs_upgrade = matches!(doc.sync_level, SyncLevel::Line | SyncLevel::Plain)
+                    && !cached.provider.contains("Apple")
+                    && !cached.provider.contains("LyricsPlus")
+                    && !cached.provider.ends_with(" · checked");
+                if needs_upgrade {
+                    if let Some(mut upgraded) = self.fetch_kpoe(track).await {
+                        if matches!(upgraded.sync_level, SyncLevel::Syllable | SyncLevel::Word) {
+                            romanize_document(&mut upgraded);
+                            if let Ok(json) = serde_json::to_string(&upgraded) {
+                                let _ = self.db.put_lyrics(
+                                    &track.video_id,
+                                    upgraded.sync_level.badge(),
+                                    &upgraded.provider,
+                                    &json,
+                                );
+                            }
+                            return Ok(Some(upgraded));
+                        }
+                    }
+                    let checked_provider = format!("{} · checked", cached.provider);
+                    let _ = self.db.put_lyrics(
+                        &track.video_id,
+                        doc.sync_level.badge(),
+                        &checked_provider,
+                        &cached.payload_json,
+                    );
+                }
                 romanize_document(&mut doc);
                 return Ok(Some(doc));
             }
@@ -125,7 +154,7 @@ impl LyricsService {
             let mut req = self.http.get(base).query(&[
                 ("title", track.title.as_str()),
                 ("artist", artist),
-                ("source", "apple,lyricsplus,musixmatch,spotify"),
+                ("source", "apple,lyricsplus,musixmatch,spotify,musixmatch-word"),
             ]);
             if !album.is_empty() {
                 req = req.query(&[("album", album)]);
@@ -209,4 +238,51 @@ fn lrclib_item_to_doc(item: LrclibResponse) -> Option<LyricsDocument> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aether_core::ArtistRef;
+
+    #[tokio::test]
+    #[ignore = "live lyricsplus word-sync check"]
+    async fn live_fetches_apple_word_sync_lyrics() {
+        let db = Arc::new(Database::open_in_memory().expect("in-memory db"));
+        let ytm = Arc::new(YtmClient::new().expect("ytm client"));
+        let svc = LyricsService::new(db, ytm);
+        let track = Track {
+            video_id: "BVR3k32x9h0".to_string(),
+            title: "Stop The Wedding!".to_string(),
+            artists: vec![ArtistRef {
+                name: "Ashe".to_string(),
+                browse_id: None,
+            }],
+            album: None,
+            duration_secs: Some(199),
+            thumbnail_url: None,
+            is_explicit: false,
+        };
+        let doc = svc
+            .fetch_lyrics(&track)
+            .await
+            .expect("fetch_lyrics")
+            .expect("expected lyrics doc");
+        let lines_with_words = doc.lines.iter().filter(|l| !l.words.is_empty()).count();
+        println!(
+            "provider={} sync={:?} lines={} with_words={}",
+            doc.provider,
+            doc.sync_level,
+            doc.lines.len(),
+            lines_with_words
+        );
+        assert!(matches!(
+            doc.sync_level,
+            SyncLevel::Syllable | SyncLevel::Word
+        ));
+        assert!(
+            lines_with_words > 20,
+            "expected > 20 word-synced lines, got {lines_with_words}"
+        );
+    }
 }

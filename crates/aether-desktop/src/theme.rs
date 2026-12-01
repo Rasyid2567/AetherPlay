@@ -33,23 +33,27 @@ pub fn has_non_latin_script(s: &str) -> bool {
     })
 }
 
+/// Strips astral emoji and variation selectors so `cosmic-text` never falls through to
+/// scanning every installed system font when rendering `Shaping::Advanced` runs.
+pub fn strip_astral_emoji(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            let u = c as u32;
+            !(u >= 0x1F000
+                || (0x2600..=0x27BF).contains(&u)
+                || (0xFE00..=0xFE0F).contains(&u)
+                || u == 0x200D)
+        })
+        .collect()
+}
+
 /// Uses `Shaping::Basic` for Latin/Greek/Cyrillic/punctuation (all covered natively
 /// by Noto Sans with zero fontdb fallback scanning). Enables `Shaping::Advanced` only
 /// for real non-Latin human scripts while stripping astral emoji/variation selectors
 /// so cosmic-text never falls through to scanning every installed Nerd Font.
 pub fn safe_text(s: &str) -> (String, text::Shaping) {
     if has_non_latin_script(s) {
-        let cleaned: String = s
-            .chars()
-            .filter(|&c| {
-                let u = c as u32;
-                !(u >= 0x1F000
-                    || (0x2600..=0x27BF).contains(&u)
-                    || (0xFE00..=0xFE0F).contains(&u)
-                    || u == 0x200D)
-            })
-            .collect();
-        (cleaned, text::Shaping::Advanced)
+        (strip_astral_emoji(s), text::Shaping::Advanced)
     } else {
         (s.to_string(), text::Shaping::Basic)
     }
@@ -449,19 +453,40 @@ pub fn pill_button(pal: AetherPalette, active: bool) -> impl Fn(&Theme, button::
     }
 }
 
-pub fn lyric_line_button() -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn lyric_line_button_focused(
+    pal: AetherPalette,
+    focus: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let f = focus.clamp(0.0, 1.0);
+    let rest_bg_alpha = 0.065 * f;
+    let rest_border_alpha = 0.11 * f;
+    let accent = pal.accent;
     move |_, status| {
-        let bg = match status {
-            button::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.06),
-            button::Status::Pressed => Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-            _ => Color::TRANSPARENT,
+        let (bg, border_color) = match status {
+            button::Status::Hovered => (
+                Color::from_rgba(1.0, 1.0, 1.0, 0.09_f32.max(rest_bg_alpha + 0.025)),
+                Color::from_rgba(1.0, 1.0, 1.0, 0.14_f32.max(rest_border_alpha)),
+            ),
+            button::Status::Pressed => (
+                Color::from_rgba(1.0, 1.0, 1.0, 0.13),
+                Color::from_rgba(accent.r, accent.g, accent.b, 0.28),
+            ),
+            _ => (
+                Color::from_rgba(1.0, 1.0, 1.0, rest_bg_alpha),
+                Color::from_rgba(1.0, 1.0, 1.0, rest_border_alpha),
+            ),
         };
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: Color::WHITE,
             border: Border {
-                radius: 12.0.into(),
-                ..Default::default()
+                color: border_color,
+                width: if f > 0.05 || matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                    1.0
+                } else {
+                    0.0
+                },
+                radius: 16.0.into(),
             },
             ..Default::default()
         }
