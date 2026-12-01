@@ -1,0 +1,368 @@
+use std::collections::VecDeque;
+use std::ffi::CStr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use anyhow::Result;
+use tokio::sync::mpsc;
+
+use crate::mpv_ffi::{
+    MpvEventEndFile, MpvEventProperty, MpvInstance, MpvWakeupHandle, MPV_END_FILE_REASON_EOF,
+    MPV_END_FILE_REASON_ERROR, MPV_END_FILE_REASON_STOP, MPV_EVENT_END_FILE,
+    MPV_EVENT_FILE_LOADED, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_FORMAT_DOUBLE,
+    MPV_FORMAT_FLAG,
+};
+
+/// Commands accepted by the dedicated `libmpv` audio thread.
+#[derive(Debug, Clone)]
+pub enum AudioCommand {
+    PlayUrl {
+        url: String,
+        user_agent: String,
+        video_id: String,
+    },
+    PlayFile {
+        path: PathBuf,
+        video_id: String,
+    },
+    AppendGaplessUrl {
+        url: String,
+        user_agent: String,
+        video_id: String,
+    },
+    AppendGaplessFile {
+        path: PathBuf,
+        video_id: String,
+    },
+    Pause,
+    Resume,
+    TogglePause,
+    SeekAbsolute(f64),
+    SeekRelative(f64),
+    SetVolume(f64),
+    SetMute(bool),
+    Stop,
+    Shutdown,
+}
+
+/// Events emitted from `libmpv` back to the UI / MPRIS controller.
+#[derive(Debug, Clone)]
+pub enum AudioEvent {
+    Position(f64),
+    Duration(f64),
+    Paused(bool),
+    Buffering(bool),
+    FileLoaded,
+    TrackEnded { eof: bool },
+    Error(String),
+}
+
+/// Smooth 60fps interpolated playback clock between mpv `time-pos` ticks.
+#[derive(Debug, Clone)]
+pub struct PlaybackClock {
+    pub last_reported_secs: f64,
+    pub duration_secs: f64,
+    pub is_playing: bool,
+    pub is_buffering: bool,
+    last_sync: Instant,
+}
+
+impl Default for PlaybackClock {
+    fn default() -> Self {
+        Self {
+            last_reported_secs: 0.0,
+            duration_secs: 0.0,
+            is_playing: false,
+            is_buffering: false,
+            last_sync: Instant::now(),
+        }
+    }
+}
+
+impl PlaybackClock {
+    pub fn reset(&mut self, duration_secs: f64) {
+        self.last_reported_secs = 0.0;
+        self.duration_secs = duration_secs.max(0.0);
+        self.is_playing = false;
+        self.is_buffering = false;
+        self.last_sync = Instant::now();
+    }
+
+    pub fn update_position(&mut self, pos_secs: f64) {
+        self.last_reported_secs = pos_secs.max(0.0);
+        self.last_sync = Instant::now();
+    }
+
+    pub fn set_playing(&mut self, playing: bool) {
+        if self.is_playing && !playing {
+            self.last_reported_secs = self.current_secs();
+        }
+        self.is_playing = playing;
+        self.last_sync = Instant::now();
+    }
+
+    pub fn set_buffering(&mut self, buffering: bool) {
+        if self.is_playing && !self.is_buffering && buffering {
+            self.last_reported_secs = self.current_secs();
+        }
+        self.is_buffering = buffering;
+        self.last_sync = Instant::now();
+    }
+
+    /// Returns interpolated playback position in seconds.
+    pub fn current_secs(&self) -> f64 {
+        let pos = if self.is_playing && !self.is_buffering {
+            self.last_reported_secs + self.last_sync.elapsed().as_secs_f64()
+        } else {
+            self.last_reported_secs
+        };
+        if self.duration_secs > 0.0 {
+            pos.clamp(0.0, self.duration_secs)
+        } else {
+            pos.max(0.0)
+        }
+    }
+
+    pub fn current_ms(&self) -> u64 {
+        (self.current_secs() * 1000.0).round().max(0.0) as u64
+    }
+}
+
+/// Controller for the single background `libmpv` thread.
+pub struct AudioEngine {
+    queue: Arc<Mutex<VecDeque<AudioCommand>>>,
+    wakeup: MpvWakeupHandle,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AudioEngine {
+    /// Initializes `libmpv` on its dedicated thread and returns `(AudioEngine, event_rx)`.
+    pub fn start(initial_volume: f64) -> Result<(Self, mpsc::UnboundedReceiver<AudioEvent>)> {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let queue_bg = Arc::clone(&queue);
+
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<MpvWakeupHandle>>();
+
+        let thread = thread::Builder::new()
+            .name("aether-mpv".to_string())
+            .spawn(move || {
+                let mpv = match build_mpv(initial_volume) {
+                    Ok(m) => {
+                        let _ = init_tx.send(Ok(m.wakeup_handle()));
+                        m
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                run_mpv_loop(mpv, queue_bg, event_tx);
+            })?;
+
+        let wakeup = init_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("mpv thread died during initialization"))??;
+
+        Ok((
+            Self {
+                queue,
+                wakeup,
+                thread: Some(thread),
+            },
+            event_rx,
+        ))
+    }
+
+    /// Sends an audio command with immediate `mpv_wakeup`.
+    pub fn send(&self, cmd: AudioCommand) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push_back(cmd);
+        }
+        self.wakeup.wakeup();
+    }
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        self.send(AudioCommand::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn build_mpv(initial_volume: f64) -> Result<MpvInstance> {
+    let mpv = MpvInstance::create()?;
+    for (k, v) in [
+        ("video", "no"),
+        ("vid", "no"),
+        ("audio-display", "no"),
+        ("terminal", "no"),
+        ("config", "no"),
+        ("ytdl", "no"),
+        ("idle", "yes"),
+        ("gapless-audio", "yes"),
+        ("prefetch-playlist", "yes"),
+        ("force-seekable", "yes"),
+        ("cache", "yes"),
+        ("demuxer-max-bytes", "24MiB"),
+        ("demuxer-max-back-bytes", "8MiB"),
+        ("audio-client-name", "AetherPlay"),
+    ] {
+        mpv.set_option_string(k, v)?;
+    }
+
+    mpv.initialize()?;
+    let vol_pct = (initial_volume.clamp(0.0, 1.0) * 100.0).round();
+    let _ = mpv.set_property_double("volume", vol_pct);
+
+    mpv.observe_property(1, "time-pos", MPV_FORMAT_DOUBLE)?;
+    mpv.observe_property(2, "duration", MPV_FORMAT_DOUBLE)?;
+    mpv.observe_property(3, "pause", MPV_FORMAT_FLAG)?;
+    mpv.observe_property(4, "paused-for-cache", MPV_FORMAT_FLAG)?;
+    Ok(mpv)
+}
+
+fn run_mpv_loop(
+    mpv: MpvInstance,
+    queue: Arc<Mutex<VecDeque<AudioCommand>>>,
+    event_tx: mpsc::UnboundedSender<AudioEvent>,
+) {
+    loop {
+        // Drain pending commands first.
+        loop {
+            let next_cmd = queue.lock().ok().and_then(|mut q| q.pop_front());
+            let Some(cmd) = next_cmd else { break };
+            if matches!(cmd, AudioCommand::Shutdown) {
+                let _ = mpv.command(&["quit"]);
+                return;
+            }
+            if let Err(err) = handle_command(&mpv, cmd) {
+                tracing::warn!("mpv command error: {err}");
+                let _ = event_tx.send(AudioEvent::Error(err.to_string()));
+            }
+        }
+
+        // Wait up to 60 seconds or until mpv event / mpv_wakeup arrives.
+        let ev = mpv.wait_event(60.0);
+        match ev.event_id {
+            MPV_EVENT_SHUTDOWN => break,
+            MPV_EVENT_FILE_LOADED => {
+                let _ = event_tx.send(AudioEvent::FileLoaded);
+            }
+            MPV_EVENT_END_FILE => {
+                if !ev.data.is_null() {
+                    let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
+                    match end.reason {
+                        MPV_END_FILE_REASON_EOF => {
+                            let _ = event_tx.send(AudioEvent::TrackEnded { eof: true });
+                        }
+                        MPV_END_FILE_REASON_ERROR => {
+                            let _ = event_tx.send(AudioEvent::Error(format!(
+                                "Playback stream error (code {})",
+                                end.error
+                            )));
+                            let _ = event_tx.send(AudioEvent::TrackEnded { eof: false });
+                        }
+                        MPV_END_FILE_REASON_STOP => {
+                            let _ = event_tx.send(AudioEvent::TrackEnded { eof: false });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MPV_EVENT_PROPERTY_CHANGE => {
+                if !ev.data.is_null() {
+                    let prop = unsafe { &*(ev.data as *const MpvEventProperty) };
+                    if !prop.name.is_null() && !prop.data.is_null() {
+                        let name = unsafe { CStr::from_ptr(prop.name) }.to_string_lossy();
+                        match (name.as_ref(), prop.format) {
+                            ("time-pos", MPV_FORMAT_DOUBLE) => {
+                                let pos = unsafe { *(prop.data as *const f64) };
+                                let _ = event_tx.send(AudioEvent::Position(pos));
+                            }
+                            ("duration", MPV_FORMAT_DOUBLE) => {
+                                let dur = unsafe { *(prop.data as *const f64) };
+                                let _ = event_tx.send(AudioEvent::Duration(dur));
+                            }
+                            ("pause", MPV_FORMAT_FLAG) => {
+                                let flag = unsafe { *(prop.data as *const std::os::raw::c_int) };
+                                let _ = event_tx.send(AudioEvent::Paused(flag != 0));
+                            }
+                            ("paused-for-cache", MPV_FORMAT_FLAG) => {
+                                let flag = unsafe { *(prop.data as *const std::os::raw::c_int) };
+                                let _ = event_tx.send(AudioEvent::Buffering(flag != 0));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn handle_command(mpv: &MpvInstance, cmd: AudioCommand) -> Result<()> {
+    match cmd {
+        AudioCommand::PlayUrl {
+            url,
+            user_agent,
+            video_id: _,
+        } => {
+            let _ = mpv.set_property_string("user-agent", &user_agent);
+            let _ = mpv.set_property_flag("pause", false);
+            mpv.command(&["loadfile", &url, "replace"])?;
+        }
+        AudioCommand::PlayFile { path, video_id: _ } => {
+            let _ = mpv.set_property_flag("pause", false);
+            let p = path.to_string_lossy();
+            mpv.command(&["loadfile", &p, "replace"])?;
+        }
+        AudioCommand::AppendGaplessUrl {
+            url,
+            user_agent,
+            video_id: _,
+        } => {
+            let _ = mpv.set_property_string("user-agent", &user_agent);
+            mpv.command(&["loadfile", &url, "append"])?;
+        }
+        AudioCommand::AppendGaplessFile { path, video_id: _ } => {
+            let p = path.to_string_lossy();
+            mpv.command(&["loadfile", &p, "append"])?;
+        }
+        AudioCommand::Pause => {
+            mpv.set_property_flag("pause", true)?;
+        }
+        AudioCommand::Resume => {
+            mpv.set_property_flag("pause", false)?;
+        }
+        AudioCommand::TogglePause => {
+            let paused = mpv.get_property_flag("pause").unwrap_or(false);
+            mpv.set_property_flag("pause", !paused)?;
+        }
+        AudioCommand::SeekAbsolute(secs) => {
+            let val = format!("{:.3}", secs.max(0.0));
+            mpv.command(&["seek", &val, "absolute"])?;
+        }
+        AudioCommand::SeekRelative(delta) => {
+            let val = format!("{delta:.3}");
+            mpv.command(&["seek", &val, "relative"])?;
+        }
+        AudioCommand::SetVolume(vol) => {
+            mpv.set_property_double("volume", (vol.clamp(0.0, 1.0)) * 100.0)?;
+        }
+        AudioCommand::SetMute(muted) => {
+            mpv.set_property_flag("mute", muted)?;
+        }
+        AudioCommand::Stop => {
+            mpv.command(&["stop"])?;
+        }
+        AudioCommand::Shutdown => {}
+    }
+    Ok(())
+}

@@ -1,0 +1,13 @@
+[package]
+name = "aether-audio"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+aether-core = { path = "../aether-core" }
+anyhow.workspace = true
+libc.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true

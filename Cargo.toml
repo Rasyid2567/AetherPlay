@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aether-core",
+    "crates/aether-ytm",
+    "crates/aether-audio",
+    "crates/aether-lyrics",
+    "crates/aether-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["AetherPlay"]
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.13", features = ["json", "query", "gzip", "brotli", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = "0.43"
+directories = "6"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+quick-xml = "0.42"
+kakasi = "0.1"
+pinyin = "0.11"
+mpris-server = "0.11"
+iced = { version = "0.14", default-features = false, features = ["wgpu", "crisp", "wayland", "x11", "tokio", "image-without-codecs", "svg", "advanced", "basic-shaping"] }
+libc = "0.2"
+futures-core = "0.3"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
