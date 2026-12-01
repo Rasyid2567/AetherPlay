@@ -19,8 +19,8 @@ use iced::{
 use crate::message::Message;
 use crate::theme::{self, AetherPalette};
 
-const MAIN_FONT_SIZE: f32 = 32.0;
-const BG_FONT_SIZE: f32 = 20.0;
+const MAIN_FONT_SIZE: f32 = 34.0;
+const BG_FONT_SIZE: f32 = 21.0;
 const ROMAN_FONT_SIZE: f32 = 15.0;
 const LEFT_INSET: f32 = 16.0;
 const WORD_RISE_PX: f32 = 1.4;
@@ -163,7 +163,7 @@ impl<P: Paragraph<Font = Font>> State<P> {
         romanization: bool,
     ) {
         self.lines.clear();
-        let max_line_w = (avail_width - LEFT_INSET - 24.0).clamp(220.0, 560.0);
+        let max_line_w = (avail_width - LEFT_INSET - 24.0).clamp(220.0, 580.0);
         let top_spacer = (viewport_h * 0.36).clamp(140.0, 380.0);
         let bottom_spacer = (viewport_h * 0.56).clamp(220.0, 520.0);
         let bold_font = theme::font_bold();
@@ -802,116 +802,156 @@ where
                                 let dur = (w.end_ms.saturating_sub(w.start_ms)).max(1) as f32;
                                 let p = ((self.pos_ms - w.start_ms) as f32 / dur).clamp(0.0, 1.0);
 
-                                // Cohesive monotonic rise (held sustained words get a subtle extra breath)
+                                let dur_strength = smoothstep(500.0, 1150.0, dur);
+                                let glow_env =
+                                    smoothstep(0.0, 0.22, p) * smoothstep(1.0, 0.72, p);
+                                let glow_strength = dur_strength * glow_env * focus * edge_fade;
+
+                                // Cohesive monotonic rise (sustained words get a smooth C1 swell)
                                 let base_rise = smoothstep(0.0, 1.0, p) * WORD_RISE_PX;
-                                let held_swell = if dur >= 850.0 {
-                                    (p * PI).sin().powf(0.8) * 1.1
-                                } else {
-                                    0.0
-                                };
+                                let held_swell = dur_strength * glow_env * 1.6;
                                 wy -= (base_rise + held_swell) * focus;
 
-                                // Subtle glyph-shaped text bloom only for long sustained words
                                 let wipe_x = wx + (w.width + 4.0) * p - 1.0;
-                                let glow_env = (p * PI).sin().powf(0.65)
-                                    * ((dur - 700.0) / 700.0).clamp(0.0, 1.0);
-                                if dur >= 750.0 && glow_env * focus * edge_fade > 0.03 {
-                                    let glow_left = (wx - 6.0).floor();
-                                    let glow_right = (wipe_x + 4.0).min(wx + w.width + 6.0);
-                                    if glow_right - glow_left > 0.5 {
-                                        let glow_strip = Rectangle::new(
-                                            Point::new(glow_left, wy - 6.0),
-                                            Size::new(glow_right - glow_left, w.height + 12.0),
-                                        );
-                                        if let Some(glow_clip) = glow_strip.intersection(&bounds) {
-                                            if glow_clip.width > 0.5 && glow_clip.height > 0.5 {
-                                                let inner_alpha =
-                                                    0.13 * glow_env * focus * edge_fade;
-                                                for (ox, oy) in [
-                                                    (-1.4_f32, -1.4),
-                                                    (1.4, -1.4),
-                                                    (-1.4, 1.4),
-                                                    (1.4, 1.4),
-                                                ] {
-                                                    renderer.fill_paragraph(
-                                                        &w.para,
-                                                        Point::new(wx + ox, wy + oy),
-                                                        Color::from_rgba(1.0, 1.0, 1.0, inner_alpha),
-                                                        glow_clip,
-                                                    );
-                                                }
-                                                let outer_alpha =
-                                                    0.065 * glow_env * focus * edge_fade;
-                                                for (ox, oy) in [
-                                                    (-2.8_f32, 0.0),
-                                                    (2.8, 0.0),
-                                                    (0.0, -2.8),
-                                                    (0.0, 2.8),
-                                                ] {
-                                                    renderer.fill_paragraph(
-                                                        &w.para,
-                                                        Point::new(wx + ox, wy + oy),
-                                                        Color::from_rgba(1.0, 1.0, 1.0, outer_alpha),
-                                                        glow_clip,
-                                                    );
+
+                                let max_boost = (9.5 / w.width.max(1.0)).min(0.085);
+                                let word_scale =
+                                    1.0 + max_boost * dur_strength * glow_env * focus;
+                                let word_xform = if word_scale > 1.001 {
+                                    let cx = wx + w.width * 0.45;
+                                    let cy = wy + w.height * 0.52;
+                                    Transformation::translate(cx, cy)
+                                        * Transformation::scale(word_scale)
+                                        * Transformation::translate(-cx, -cy)
+                                } else {
+                                    Transformation::IDENTITY
+                                };
+
+                                renderer.with_transformation(word_xform, |renderer| {
+                                    if glow_strength > 0.015 {
+                                        // Layers A & B: Zero-seam two-tier analytical GPU bloom
+                                        let lit_w = (wipe_x - wx).clamp(0.0, w.width);
+                                        let lit_ramp = smoothstep(0.0, 14.0, lit_w);
+                                        let bloom = glow_strength * lit_ramp;
+                                        if bloom > 0.01 {
+                                            let inset = (lit_w * 0.16).min(7.0);
+                                            let spine_x = wx + inset;
+                                            let spine_w = (lit_w - inset * 2.0).max(2.0);
+                                            let spine_cy = wy + w.height * 0.50;
+                                            let s_outer = (0.10 * bloom).clamp(0.0, 0.16);
+                                            let s_inner = (0.20 * bloom).clamp(0.0, 0.28);
+                                            draw_bloom_spine(
+                                                renderer, spine_x, spine_cy, spine_w, 2.0, s_outer,
+                                                36.0,
+                                            );
+                                            draw_bloom_spine(
+                                                renderer, spine_x, spine_cy, spine_w, 3.0, s_inner,
+                                                18.0,
+                                            );
+                                        }
+
+                                        // Layer C: Interleaved 16-sample tight glyph-hugging softness
+                                        let glow_left = (wx - 6.0).floor();
+                                        let glow_right =
+                                            (wipe_x + 5.0).min(wx + w.width + 6.0);
+                                        if glow_right - glow_left > 0.5 {
+                                            let glow_strip = Rectangle::new(
+                                                Point::new(glow_left, wy - 6.0),
+                                                Size::new(glow_right - glow_left, w.height + 12.0),
+                                            );
+                                            if let Some(glow_clip) = glow_strip.intersection(&bounds)
+                                            {
+                                                if glow_clip.width > 0.5 && glow_clip.height > 0.5
+                                                {
+                                                    let ring1_a = 0.028 * glow_strength;
+                                                    for step in 0..8 {
+                                                        let a = (step as f32) * (PI * 0.25);
+                                                        renderer.fill_paragraph(
+                                                            &w.para,
+                                                            Point::new(
+                                                                wx + a.cos() * 1.6,
+                                                                wy + a.sin() * 1.6,
+                                                            ),
+                                                            Color::from_rgba(
+                                                                1.0, 1.0, 1.0, ring1_a,
+                                                            ),
+                                                            glow_clip,
+                                                        );
+                                                    }
+                                                    let ring2_a = 0.014 * glow_strength;
+                                                    for step in 0..8 {
+                                                        let a = ((step as f32) + 0.5) * (PI * 0.25);
+                                                        renderer.fill_paragraph(
+                                                            &w.para,
+                                                            Point::new(
+                                                                wx + a.cos() * 3.2,
+                                                                wy + a.sin() * 3.2,
+                                                            ),
+                                                            Color::from_rgba(
+                                                                1.0, 1.0, 1.0, ring2_a,
+                                                            ),
+                                                            glow_clip,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
 
-                                // Pass 0: Unlit base of the word
-                                renderer.fill_paragraph(
-                                    &w.para,
-                                    Point::new(wx, wy),
-                                    Color::from_rgba(1.0, 1.0, 1.0, unsung_alpha * edge_fade),
-                                    bounds,
-                                );
-
-                                // Passes 1-6: Smooth feathered horizontal liquid wipe
-                                let clip_top = wy - 4.0;
-                                let clip_h = w.height + 8.0;
-                                let lead_scale = (p * 5.0).clamp(0.0, 1.0);
-                                let feather_passes = [
-                                    (14.0_f32, 0.12_f32),
-                                    (10.0_f32, 0.16_f32),
-                                    (6.0_f32, 0.22_f32),
-                                    (3.0_f32, 0.34_f32),
-                                    (0.5_f32, 0.52_f32),
-                                    (-2.0_f32, sung_alpha),
-                                ];
-
-                                for (offset, base_a) in feather_passes {
-                                    let pass_alpha = if offset < 0.0 {
-                                        base_a * edge_fade
-                                    } else {
-                                        base_a * focus * edge_fade
-                                    };
-                                    if pass_alpha <= 0.01 {
-                                        continue;
-                                    }
-                                    let clip_left = (wx - 2.0).floor();
-                                    let clip_right =
-                                        (wipe_x + offset * lead_scale).min(wx + w.width + 3.0);
-                                    let raw_w = clip_right - clip_left;
-                                    if raw_w <= 0.5 {
-                                        continue;
-                                    }
-                                    let strip = Rectangle::new(
-                                        Point::new(clip_left, clip_top),
-                                        Size::new(raw_w, clip_h),
+                                    // Pass 0: Unlit base of the word
+                                    renderer.fill_paragraph(
+                                        &w.para,
+                                        Point::new(wx, wy),
+                                        Color::from_rgba(1.0, 1.0, 1.0, unsung_alpha * edge_fade),
+                                        bounds,
                                     );
-                                    if let Some(clipped) = strip.intersection(&bounds) {
-                                        if clipped.width > 0.5 && clipped.height > 0.5 {
-                                            renderer.fill_paragraph(
-                                                &w.para,
-                                                Point::new(wx, wy),
-                                                Color::from_rgba(1.0, 1.0, 1.0, pass_alpha),
-                                                clipped,
-                                            );
+
+                                    // Passes 1-7: Silky feathered horizontal liquid wipe
+                                    let clip_top = wy - 4.0;
+                                    let clip_h = w.height + 8.0;
+                                    let lead_scale = (p * 5.0).clamp(0.0, 1.0);
+                                    let feather_passes = [
+                                        (18.0_f32, 0.09_f32),
+                                        (13.0_f32, 0.13_f32),
+                                        (9.0_f32, 0.18_f32),
+                                        (5.5_f32, 0.25_f32),
+                                        (2.5_f32, 0.38_f32),
+                                        (0.0_f32, 0.56_f32),
+                                        (-2.0_f32, sung_alpha),
+                                    ];
+
+                                    for (offset, base_a) in feather_passes {
+                                        let pass_alpha = if offset < 0.0 {
+                                            base_a * edge_fade
+                                        } else {
+                                            base_a * focus * edge_fade
+                                        };
+                                        if pass_alpha <= 0.01 {
+                                            continue;
+                                        }
+                                        let clip_left = (wx - 2.0).floor();
+                                        let clip_right =
+                                            (wipe_x + offset * lead_scale).min(wx + w.width + 3.0);
+                                        let raw_w = clip_right - clip_left;
+                                        if raw_w <= 0.5 {
+                                            continue;
+                                        }
+                                        let strip = Rectangle::new(
+                                            Point::new(clip_left, clip_top),
+                                            Size::new(raw_w, clip_h),
+                                        );
+                                        if let Some(clipped) = strip.intersection(&bounds) {
+                                            if clipped.width > 0.5 && clipped.height > 0.5 {
+                                                renderer.fill_paragraph(
+                                                    &w.para,
+                                                    Point::new(wx, wy),
+                                                    Color::from_rgba(1.0, 1.0, 1.0, pass_alpha),
+                                                    clipped,
+                                                );
+                                            }
                                         }
                                     }
-                                }
+                                });
                             } else if self.pos_ms >= w.end_ms {
                                 // Keep already-sung words aligned on the risen active baseline;
                                 // the line eases gently back together as focus returns to 0.
@@ -962,6 +1002,36 @@ where
             }
         });
     }
+}
+
+fn draw_bloom_spine<Renderer: renderer::Renderer>(
+    renderer: &mut Renderer,
+    x: f32,
+    cy: f32,
+    w: f32,
+    h: f32,
+    strength: f32,
+    blur_radius: f32,
+) {
+    if strength <= 0.005 {
+        return;
+    }
+    renderer.fill_quad(
+        Quad {
+            bounds: Rectangle::new(Point::new(x, cy - h * 0.5), Size::new(w, h)),
+            border: Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
+            shadow: Shadow {
+                color: Color::from_rgba(1.0, 1.0, 1.0, strength),
+                offset: Vector::ZERO,
+                blur_radius,
+            },
+            snap: false,
+        },
+        Background::Color(Color::from_rgba(1.0, 1.0, 1.0, strength * 0.52)),
+    );
 }
 
 fn draw_interlude_dots<Renderer: renderer::Renderer>(
