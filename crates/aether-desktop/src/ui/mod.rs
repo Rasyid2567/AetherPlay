@@ -1,3 +1,4 @@
+pub mod apple_lyrics_widget;
 pub mod detail;
 pub mod home;
 pub mod lyrics_shader;

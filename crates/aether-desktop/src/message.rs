@@ -5,7 +5,6 @@ use aether_core::{
     AudioQuality, CollectionDetail, HomeSection, SearchFilter, SearchResults, SponsorSegment, Track,
 };
 use aether_lyrics::LyricsDocument;
-use iced::widget::scrollable;
 use iced::{keyboard, window, Size};
 
 use crate::mpris::MprisCommand;
@@ -108,7 +107,7 @@ pub enum Message {
         video_id: String,
         doc: Option<LyricsDocument>,
     },
-    LyricsScrolled(scrollable::Viewport),
+    LyricsManualScroll,
     ResyncLyrics,
 
     // Visuals & animation

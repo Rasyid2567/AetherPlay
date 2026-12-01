@@ -68,7 +68,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let top_glow = clamp(1.18 - in.uv.y * 1.15, 0.18, 1.0);
     let shell_mix = mix(top_glow, 1.0, smoothstep(0.42, 0.85, intensity));
 
-    let vignette = clamp(1.12 - length(pr) * 0.45, 0.45, 1.0);
+    let vignette = clamp(1.18 - length(pr) * 0.38, 0.52, 1.0);
     let base = vec3<f32>(0.031, 0.031, 0.043);
     col = mix(base, col * vignette, intensity * shell_mix);
 

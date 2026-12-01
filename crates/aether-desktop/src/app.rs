@@ -151,15 +151,9 @@ pub struct AetherApp {
     // Lyrics & Apple Music animation
     active_lyrics: Option<LyricsDocument>,
     lyrics_loading: bool,
-    lyrics_line_focus: Vec<f32>,
-    lyrics_scroll_id: Id,
-    current_scroll_y: f32,
-    target_scroll_y: f32,
-    lyrics_viewport_h: f32,
-    lyrics_content_h: f32,
     manual_scroll_until: Option<Instant>,
-    programmatic_scroll_until: Option<Instant>,
-    last_auto_scroll_line: Option<usize>,
+    lyrics_resync_gen: u64,
+    lyrics_settle_until: Option<Instant>,
     anim_time: f32,
     last_tick: Instant,
 
@@ -253,15 +247,9 @@ impl AetherApp {
             skipped_segments: HashSet::new(),
             active_lyrics: None,
             lyrics_loading: false,
-            lyrics_line_focus: Vec::new(),
-            lyrics_scroll_id: Id::unique(),
-            current_scroll_y: 0.0,
-            target_scroll_y: 0.0,
-            lyrics_viewport_h: 480.0,
-            lyrics_content_h: 900.0,
             manual_scroll_until: None,
-            programmatic_scroll_until: None,
-            last_auto_scroll_line: None,
+            lyrics_resync_gen: 0,
+            lyrics_settle_until: None,
             anim_time: 0.0,
             last_tick: Instant::now(),
             thumbs,
@@ -300,17 +288,6 @@ impl AetherApp {
 
     fn active_track(&self) -> Option<&Track> {
         self.current_index.and_then(|idx| self.queue.get(idx))
-    }
-
-    fn lyrics_focus_animating(&self) -> bool {
-        let Some(doc) = &self.active_lyrics else {
-            return false;
-        };
-        let active_idx = doc.active_line_index(self.clock.current_ms());
-        self.lyrics_line_focus.iter().enumerate().any(|(idx, &f)| {
-            let target = if active_idx == Some(idx) { 1.0 } else { 0.0 };
-            (target - f).abs() > 0.005
-        })
     }
 
     fn sidebar_collapsed(&self) -> bool {
@@ -352,13 +329,15 @@ impl AetherApp {
         });
 
         let lyrics_visible = self.lyrics_fullscreen || self.page == Page::Lyrics;
-        let scroll_active = (self.target_scroll_y - self.current_scroll_y).abs() > 0.6;
+        let settle_active = lyrics_visible
+            && self
+                .lyrics_settle_until
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false);
         let animate_shader = lyrics_visible && !self.settings.lyrics_low_power && self.clock.is_playing;
-        let focus_animating = lyrics_visible && self.lyrics_focus_animating();
         let needs_tick = (self.clock.is_playing && !self.clock.is_buffering)
             || self.palette_lerping
-            || scroll_active
-            || focus_animating
+            || settle_active
             || animate_shader
             || self.toast.is_some();
 
@@ -410,7 +389,7 @@ impl AetherApp {
             }
             Message::ToggleLyricsFullscreen => {
                 self.lyrics_fullscreen = !self.lyrics_fullscreen;
-                self.last_auto_scroll_line = None;
+                self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(1400));
                 Task::none()
             }
 
@@ -696,7 +675,7 @@ impl AetherApp {
                 self.queue.clear();
                 self.current_index = None;
                 self.active_lyrics = None;
-                self.lyrics_line_focus.clear();
+                self.lyrics_settle_until = None;
                 self.gapless_queued_video_id = None;
                 self.gapless_prefetched_for = None;
                 self.audio.send(AudioCommand::Stop);
@@ -759,6 +738,7 @@ impl AetherApp {
                     self.audio.send(AudioCommand::SeekAbsolute(target));
                     self.clock.update_position(target);
                     self.mpris.emit_seeked(target);
+                    self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(1400));
                 }
                 Task::none()
             }
@@ -766,7 +746,7 @@ impl AetherApp {
                 self.audio.send(AudioCommand::SeekAbsolute(secs));
                 self.clock.update_position(secs);
                 self.mpris.emit_seeked(secs);
-                self.last_auto_scroll_line = None;
+                self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(1400));
                 Task::none()
             }
             Message::VolumeChanged(vol) => {
@@ -901,47 +881,22 @@ impl AetherApp {
             Message::LyricsLoaded { video_id, doc } => {
                 if self.active_track().map(|t| t.video_id.as_str()) == Some(video_id.as_str()) {
                     self.lyrics_loading = false;
-                    self.lyrics_line_focus = doc
-                        .as_ref()
-                        .map(|d| vec![0.0; d.lines.len()])
-                        .unwrap_or_default();
                     self.active_lyrics = doc;
-                    self.last_auto_scroll_line = None;
-                    if self.clock.current_ms() < 2000 {
-                        self.current_scroll_y = 0.0;
-                        self.target_scroll_y = 0.0;
-                        self.programmatic_scroll_until =
-                            Some(Instant::now() + Duration::from_millis(120));
-                        return operation::scroll_to(
-                            self.lyrics_scroll_id.clone(),
-                            operation::AbsoluteOffset {
-                                x: None,
-                                y: Some(0.0),
-                            },
-                        );
-                    }
+                    self.manual_scroll_until = None;
+                    self.lyrics_resync_gen = self.lyrics_resync_gen.wrapping_add(1);
+                    self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(1400));
                 }
                 Task::none()
             }
-            Message::LyricsScrolled(viewport) => {
-                let abs_y = viewport.absolute_offset().y;
-                self.lyrics_viewport_h = viewport.bounds().height;
-                self.lyrics_content_h = viewport.content_bounds().height;
-
-                let is_programmatic = self
-                    .programmatic_scroll_until
-                    .map(|t| Instant::now() < t)
-                    .unwrap_or(false);
-                if !is_programmatic && (abs_y - self.current_scroll_y).abs() > 10.0 {
-                    self.current_scroll_y = abs_y;
-                    self.target_scroll_y = abs_y;
-                    self.manual_scroll_until = Some(Instant::now() + Duration::from_secs(4));
-                }
+            Message::LyricsManualScroll => {
+                self.manual_scroll_until = Some(Instant::now() + Duration::from_secs(4));
+                self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(900));
                 Task::none()
             }
             Message::ResyncLyrics => {
                 self.manual_scroll_until = None;
-                self.last_auto_scroll_line = None;
+                self.lyrics_resync_gen = self.lyrics_resync_gen.wrapping_add(1);
+                self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(1400));
                 Task::none()
             }
 
@@ -1014,8 +969,6 @@ impl AetherApp {
             // Window / Keyboard / MPRIS
             Message::WindowResized(size) => {
                 self.window_size = size;
-                self.lyrics_viewport_h =
-                    (size.height - if self.lyrics_fullscreen { 160.0 } else { 220.0 }).max(260.0);
                 Task::none()
             }
             Message::WindowDrag => window::oldest().and_then(window::drag),
@@ -1057,7 +1010,6 @@ impl AetherApp {
             let lyrics_pane = ui::lyrics_view::view(
                 active_track,
                 self.active_lyrics.as_ref(),
-                &self.lyrics_line_focus,
                 self.lyrics_loading,
                 pos_ms,
                 self.anim_time,
@@ -1066,38 +1018,28 @@ impl AetherApp {
                 self.settings.lyrics_romanization,
                 true,
                 self.window_size.width,
-                self.lyrics_scroll_id.clone(),
                 manual_paused,
+                self.lyrics_resync_gen,
                 &self.thumbs,
                 pal,
             );
 
-            if let Some(track) = active_track {
-                let docked_bar = container(ui::player_bar::view(
-                    track,
-                    &self.thumbs,
+            if active_track.is_some() {
+                let docked_bar = container(ui::player_bar::fullscreen_view(
                     self.clock.is_playing,
-                    self.clock.is_buffering,
                     pos_secs,
                     dur_secs,
                     self.settings.volume,
                     self.muted,
                     self.shuffle,
                     self.repeat,
-                    &self.page,
                     self.queue_open,
                     self.toast.as_ref().map(|(s, _)| s.as_str()),
                     pal,
                 ))
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .align_y(iced::alignment::Vertical::Bottom)
-                .padding(Padding {
-                    top: 0.0,
-                    right: 14.0,
-                    bottom: 14.0,
-                    left: 14.0,
-                });
+                .align_y(iced::alignment::Vertical::Bottom);
 
                 stack![lyrics_pane, docked_bar].into()
             } else {
@@ -1136,7 +1078,6 @@ impl AetherApp {
                 Page::Lyrics => ui::lyrics_view::view(
                     active_track,
                     self.active_lyrics.as_ref(),
-                    &self.lyrics_line_focus,
                     self.lyrics_loading,
                     pos_ms,
                     self.anim_time,
@@ -1145,8 +1086,8 @@ impl AetherApp {
                     self.settings.lyrics_romanization,
                     false,
                     self.window_size.width,
-                    self.lyrics_scroll_id.clone(),
                     manual_paused,
+                    self.lyrics_resync_gen,
                     &self.thumbs,
                     pal,
                 ),
@@ -1404,10 +1345,9 @@ impl AetherApp {
         self.sponsor_segments.clear();
         self.skipped_segments.clear();
         self.active_lyrics = None;
-        self.lyrics_line_focus.clear();
         self.lyrics_loading = true;
-        self.last_auto_scroll_line = None;
         self.manual_scroll_until = None;
+        self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(1400));
 
         self.sync_mpris(true);
 
@@ -1648,59 +1588,10 @@ impl AetherApp {
             }
         }
 
-        // Apple Music 60fps per-line focus bloom + spring scroll toward active lyric line
-        let lyrics_visible = self.lyrics_fullscreen || self.page == Page::Lyrics;
-        let manual_paused = self.manual_scroll_until.map(|t| now < t).unwrap_or(false);
-
-        if lyrics_visible {
-            if let Some(doc) = &self.active_lyrics {
-                let pos_ms = self.clock.current_ms();
-                let active_idx = doc.active_line_index(pos_ms);
-
-                if self.lyrics_line_focus.len() != doc.lines.len() {
-                    self.lyrics_line_focus.resize(doc.lines.len(), 0.0);
-                }
-                let ease = 1.0 - (-dt * 11.0).exp();
-                for (idx, focus) in self.lyrics_line_focus.iter_mut().enumerate() {
-                    let target = if active_idx == Some(idx) { 1.0 } else { 0.0 };
-                    let diff = target - *focus;
-                    if diff.abs() < 0.002 {
-                        *focus = target;
-                    } else {
-                        *focus += diff * ease;
-                    }
-                }
-
-                if !manual_paused {
-                    if let Some(active_idx) = active_idx {
-                        if self.last_auto_scroll_line != Some(active_idx) {
-                            self.last_auto_scroll_line = Some(active_idx);
-                            self.target_scroll_y = estimate_lyric_scroll_y(
-                                doc,
-                                active_idx,
-                                self.settings.lyrics_romanization,
-                                self.lyrics_viewport_h,
-                                self.lyrics_content_h,
-                                self.window_size.width,
-                            );
-                        }
-                    }
-                }
+        if let Some(until) = self.lyrics_settle_until {
+            if now >= until {
+                self.lyrics_settle_until = None;
             }
-        }
-
-        let diff = self.target_scroll_y - self.current_scroll_y;
-        if lyrics_visible && !manual_paused && diff.abs() > 0.6 {
-            let spring = 1.0 - (-dt * 7.5).exp();
-            self.current_scroll_y += diff * spring;
-            self.programmatic_scroll_until = Some(now + Duration::from_millis(60));
-            return operation::scroll_to(
-                self.lyrics_scroll_id.clone(),
-                operation::AbsoluteOffset {
-                    x: None,
-                    y: Some(self.current_scroll_y.max(0.0)),
-                },
-            );
         }
 
         Task::none()
@@ -1905,39 +1796,4 @@ fn shelf_thumb_url(item: &ShelfItem) -> Option<String> {
         | ShelfItem::Playlist { thumbnail_url, .. }
         | ShelfItem::Artist { thumbnail_url, .. } => thumbnail_url.clone(),
     }
-}
-
-fn estimate_lyric_scroll_y(
-    doc: &LyricsDocument,
-    active_idx: usize,
-    romanization: bool,
-    viewport_h: f32,
-    content_h: f32,
-    window_width: f32,
-) -> f32 {
-    let pane_w = if window_width >= 880.0 {
-        window_width * 0.56
-    } else {
-        window_width - 80.0
-    };
-    let chars_per_line = (pane_w / 16.5).clamp(22.0, 44.0);
-    let mut y = 120.0f32;
-    for (idx, line) in doc.lines.iter().enumerate() {
-        let char_count = line.text.chars().count();
-        let wrap_lines = ((char_count as f32 / chars_per_line).ceil()).max(1.0);
-        let line_h = wrap_lines * 36.0
-            + if romanization && line.romanized.is_some() {
-                22.0
-            } else {
-                0.0
-            }
-            + 26.0;
-        if idx == active_idx {
-            let max_scroll = (content_h - viewport_h).max(0.0);
-            let target = (y + line_h * 0.5) - viewport_h * 0.36;
-            return target.clamp(0.0, max_scroll.max(target));
-        }
-        y += line_h;
-    }
-    0.0
 }

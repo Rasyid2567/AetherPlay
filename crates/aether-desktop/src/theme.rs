@@ -453,46 +453,6 @@ pub fn pill_button(pal: AetherPalette, active: bool) -> impl Fn(&Theme, button::
     }
 }
 
-pub fn lyric_line_button_focused(
-    pal: AetherPalette,
-    focus: f32,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    let f = focus.clamp(0.0, 1.0);
-    let rest_bg_alpha = 0.065 * f;
-    let rest_border_alpha = 0.11 * f;
-    let accent = pal.accent;
-    move |_, status| {
-        let (bg, border_color) = match status {
-            button::Status::Hovered => (
-                Color::from_rgba(1.0, 1.0, 1.0, 0.09_f32.max(rest_bg_alpha + 0.025)),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.14_f32.max(rest_border_alpha)),
-            ),
-            button::Status::Pressed => (
-                Color::from_rgba(1.0, 1.0, 1.0, 0.13),
-                Color::from_rgba(accent.r, accent.g, accent.b, 0.28),
-            ),
-            _ => (
-                Color::from_rgba(1.0, 1.0, 1.0, rest_bg_alpha),
-                Color::from_rgba(1.0, 1.0, 1.0, rest_border_alpha),
-            ),
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: Color::WHITE,
-            border: Border {
-                color: border_color,
-                width: if f > 0.05 || matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                    1.0
-                } else {
-                    0.0
-                },
-                radius: 16.0.into(),
-            },
-            ..Default::default()
-        }
-    }
-}
-
 pub fn slim_slider(pal: AetherPalette) -> impl Fn(&Theme, slider::Status) -> slider::Style {
     move |_, status| {
         let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
