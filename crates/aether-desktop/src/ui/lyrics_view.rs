@@ -28,19 +28,19 @@ pub fn view<'a>(
 ) -> Element<'a, Message> {
     let background_layer: Element<'a, Message> = if low_power {
         let c0 = Color::from_rgb(
-            mesh_colors[0][0] * 0.65,
-            mesh_colors[0][1] * 0.65,
-            mesh_colors[0][2] * 0.65,
+            mesh_colors[0][0] * 0.90,
+            mesh_colors[0][1] * 0.90,
+            mesh_colors[0][2] * 0.90,
         );
         let c1 = Color::from_rgb(
-            mesh_colors[1][0] * 0.48,
-            mesh_colors[1][1] * 0.48,
-            mesh_colors[1][2] * 0.48,
+            mesh_colors[1][0] * 0.68,
+            mesh_colors[1][1] * 0.68,
+            mesh_colors[1][2] * 0.68,
         );
         let grad = Linear::new(Degrees(135.0))
             .add_stop(0.0, c0)
             .add_stop(0.65, c1)
-            .add_stop(1.0, Color::from_rgb(0.04, 0.04, 0.06));
+            .add_stop(1.0, Color::from_rgb(0.06, 0.06, 0.09));
         container(space().width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -100,7 +100,7 @@ pub fn view<'a>(
                 .font(theme::font_semibold()),
         )
         .padding([6, 12])
-        .style(theme::pill_button(pal, romanization))
+        .style(lyrics_glass_pill(romanization))
         .on_press(Message::ToggleLyricsRomanization(!romanization)),
         button(
             text(if low_power { "Static BG" } else { "Animated BG" })
@@ -108,7 +108,7 @@ pub fn view<'a>(
                 .font(theme::font_semibold()),
         )
         .padding([6, 12])
-        .style(theme::pill_button(pal, !low_power))
+        .style(lyrics_glass_pill(!low_power))
         .on_press(Message::ToggleLyricsLowPower(!low_power)),
         button(icon(
             if fullscreen { Icon::Close } else { Icon::Expand },
@@ -136,7 +136,7 @@ pub fn view<'a>(
     );
 
     let main_body: Element<'a, Message> = if wide {
-        let cover_px = if window_width >= 1060.0 { 340.0 } else { 270.0 };
+        let cover_px = if window_width >= 1060.0 { 360.0 } else { 280.0 };
         let art = artwork_box(
             thumbs,
             track.thumbnail_url.as_deref(),
@@ -152,12 +152,12 @@ pub fn view<'a>(
             art,
             space().height(18),
             text(title_txt)
-                .size(24)
+                .size(26)
                 .font(theme::font_bold())
                 .shaping(title_shaping)
                 .color(Color::WHITE),
             text(artist_txt)
-                .size(14)
+                .size(15)
                 .font(theme::font_medium())
                 .shaping(artist_shaping)
                 .color(Color::from_rgba(1.0, 1.0, 1.0, 0.68)),
@@ -167,9 +167,9 @@ pub fn view<'a>(
 
         row![
             container(left_info)
-                .width(Length::FillPortion(44))
+                .width(Length::FillPortion(45))
                 .height(Length::Fill)
-                .center_x(Length::FillPortion(44))
+                .center_x(Length::FillPortion(45))
                 .center_y(Length::Fill)
                 .padding(Padding {
                     top: 0.0,
@@ -178,7 +178,7 @@ pub fn view<'a>(
                     left: 32.0,
                 }),
             container(lyrics_pane)
-                .width(Length::FillPortion(56))
+                .width(Length::FillPortion(55))
                 .height(Length::Fill)
                 .padding(Padding {
                     top: 0.0,
@@ -372,4 +372,46 @@ fn build_lyrics_pane<'a>(
     }
 
     layers.into()
+}
+
+fn lyrics_glass_pill(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
+        let bg = if active {
+            if pressed {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.24)
+            } else if hovered {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.20)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+            }
+        } else if pressed {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.15)
+        } else if hovered {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.11)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.05)
+        };
+        let border_color = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.22)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+        };
+        let text_color = if active {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.92)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.58)
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color,
+            border: iced::Border {
+                color: border_color,
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..Default::default()
+        }
+    }
 }

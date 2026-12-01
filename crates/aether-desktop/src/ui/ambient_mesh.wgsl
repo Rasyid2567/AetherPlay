@@ -27,6 +27,12 @@ fn hash12(p: vec2<f32>) -> f32 {
     return fract((p3.x + p3.y) * p3.z);
 }
 
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let t = u.time_intensity_res.x;
@@ -61,20 +67,24 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     ) / weight_sum;
 
     // Gentle sinusoidal breathing luminosity.
-    let breathe = 0.90 + 0.10 * sin(t * 0.9 + length(pr) * 2.0);
+    let breathe = 0.93 + 0.07 * sin(t * 0.85 + length(pr) * 1.8);
     col *= breathe;
 
     // For calm shell mode (intensity < 0.65), bias color bloom softly from top-left toward obsidian.
     let top_glow = clamp(1.18 - in.uv.y * 1.15, 0.18, 1.0);
     let shell_mix = mix(top_glow, 1.0, smoothstep(0.42, 0.85, intensity));
 
-    let vignette = clamp(1.18 - length(pr) * 0.38, 0.52, 1.0);
-    let base = vec3<f32>(0.031, 0.031, 0.043);
-    col = mix(base, col * vignette, intensity * shell_mix);
+    let lit = mix(1.08, 0.76, smoothstep(0.10, 0.95, in.uv.x * 0.55 + in.uv.y * 0.45));
+    let vignette = clamp(1.06 - length(pr) * 0.36, 0.60, 1.0);
+    let base = vec3<f32>(0.062, 0.060, 0.092);
+    col = mix(base, col * vignette * lit, intensity * shell_mix);
 
     // Subtle triangular dither to prevent gradient banding on dark 8-bit displays.
     let dither = (hash12(in.pos.xy) - 0.5) / 255.0;
     col = clamp(col + vec3<f32>(dither), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (u.colors[0].w > 0.5) {
+        col = srgb_to_linear(col);
+    }
 
     return vec4<f32>(col, 1.0);
 }

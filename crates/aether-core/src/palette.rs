@@ -84,7 +84,7 @@ pub fn extract_palette_from_bytes(bytes: &[u8]) -> Option<AccentPalette> {
                 hsl_to_rgb((h + shift) % 1.0, s.clamp(0.35, 0.75), 0.24)
             });
         let (mh, ms, ml) = rgb_to_hsl(base[0], base[1], base[2]);
-        mesh[i] = hsl_to_rgb(mh, ms.clamp(0.34, 0.80), ml.clamp(0.22, 0.44));
+        mesh[i] = hsl_to_rgb(mh, ms.clamp(0.36, 0.78), ml.clamp(0.18, 0.34));
     }
 
     Some(AccentPalette { accent, mesh })

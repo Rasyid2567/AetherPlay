@@ -18,6 +18,7 @@ pub struct AmbientMeshPipeline {
     render_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    is_srgb: bool,
 }
 
 impl shader::Pipeline for AmbientMeshPipeline {
@@ -93,6 +94,7 @@ impl shader::Pipeline for AmbientMeshPipeline {
             render_pipeline,
             uniform_buffer,
             bind_group,
+            is_srgb: format.is_srgb(),
         }
     }
 }
@@ -116,6 +118,8 @@ impl shader::Primitive for AmbientMeshPrimitive {
         viewport: &Viewport,
     ) {
         let scale = viewport.scale_factor();
+        let mut colors = self.colors;
+        colors[0][3] = if pipeline.is_srgb { 1.0 } else { 0.0 };
         let uniforms = ShaderUniforms {
             time_intensity_res: [
                 self.time,
@@ -123,7 +127,7 @@ impl shader::Primitive for AmbientMeshPrimitive {
                 (bounds.width * scale).max(1.0),
                 (bounds.height * scale).max(1.0),
             ],
-            colors: self.colors,
+            colors,
         };
         queue.write_buffer(&pipeline.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }

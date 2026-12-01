@@ -19,12 +19,11 @@ use iced::{
 use crate::message::Message;
 use crate::theme::{self, AetherPalette};
 
-const MAIN_FONT_SIZE: f32 = 29.0;
-const BG_FONT_SIZE: f32 = 21.0;
-const ROMAN_FONT_SIZE: f32 = 14.5;
-const LEFT_INSET: f32 = 14.0;
-const TOP_SPACER: f32 = 120.0;
-const BOTTOM_SPACER: f32 = 220.0;
+const MAIN_FONT_SIZE: f32 = 32.0;
+const BG_FONT_SIZE: f32 = 20.0;
+const ROMAN_FONT_SIZE: f32 = 15.0;
+const LEFT_INSET: f32 = 16.0;
+const WORD_RISE_PX: f32 = 1.4;
 
 pub fn apple_lyrics_view<'a>(
     doc: &'a LyricsDocument,
@@ -85,6 +84,7 @@ struct LayoutKey {
     first_start_ms: u64,
     content_hash: u64,
     width_px: u32,
+    viewport_h_bucket: u32,
     romanization: bool,
     sync_is_plain: bool,
 }
@@ -135,11 +135,12 @@ impl<P: Paragraph<Font = Font>> State<P> {
         viewport_h: f32,
     ) {
         let width_px = avail_width.round().max(240.0) as u32;
-        let key = compute_layout_key(doc, width_px, romanization);
+        let viewport_h_bucket = ((viewport_h / 24.0).round() as u32).max(8);
+        let key = compute_layout_key(doc, width_px, viewport_h_bucket, romanization);
         let rebuilt = self.cache_key.as_ref() != Some(&key);
 
         if rebuilt {
-            self.rebuild_layout(doc, width_px as f32, romanization);
+            self.rebuild_layout(doc, width_px as f32, viewport_h, romanization);
             self.cache_key = Some(key);
 
             let active_idx = doc.active_line_index(pos_ms);
@@ -154,9 +155,17 @@ impl<P: Paragraph<Font = Font>> State<P> {
         }
     }
 
-    fn rebuild_layout(&mut self, doc: &LyricsDocument, avail_width: f32, romanization: bool) {
+    fn rebuild_layout(
+        &mut self,
+        doc: &LyricsDocument,
+        avail_width: f32,
+        viewport_h: f32,
+        romanization: bool,
+    ) {
         self.lines.clear();
-        let max_line_w = (avail_width - LEFT_INSET - 24.0).max(200.0);
+        let max_line_w = (avail_width - LEFT_INSET - 24.0).clamp(220.0, 560.0);
+        let top_spacer = (viewport_h * 0.36).clamp(140.0, 380.0);
+        let bottom_spacer = (viewport_h * 0.56).clamp(220.0, 520.0);
         let bold_font = theme::font_bold();
         let roman_font = theme::font_medium();
 
@@ -164,7 +173,7 @@ impl<P: Paragraph<Font = Font>> State<P> {
         let bg_space_w = measure_space_width::<P>(bold_font, BG_FONT_SIZE);
 
         let is_plain = doc.sync_level == SyncLevel::Plain;
-        let mut cursor_y = TOP_SPACER;
+        let mut cursor_y = top_spacer;
 
         if !is_plain {
             if let Some(first) = doc.lines.first() {
@@ -184,7 +193,7 @@ impl<P: Paragraph<Font = Font>> State<P> {
 
         for (idx, line) in doc.lines.iter().enumerate() {
             if idx > 0 {
-                cursor_y += if line.is_background { 6.0 } else { 24.0 };
+                cursor_y += if line.is_background { 8.0 } else { 32.0 };
             }
 
             let base_y = cursor_y;
@@ -258,7 +267,7 @@ impl<P: Paragraph<Font = Font>> State<P> {
                         content: word_txt.as_str(),
                         bounds: Size::new(max_line_w, f32::INFINITY),
                         size: Pixels(font_size),
-                        line_height: LineHeight::Relative(1.22),
+                        line_height: LineHeight::Relative(1.24),
                         font: bold_font,
                         align_x: TextAlignment::Left,
                         align_y: alignment::Vertical::Top,
@@ -270,7 +279,7 @@ impl<P: Paragraph<Font = Font>> State<P> {
                             content: word_txt.as_str(),
                             bounds: Size::new(max_line_w, f32::INFINITY),
                             size: Pixels(font_size),
-                            line_height: LineHeight::Relative(1.22),
+                            line_height: LineHeight::Relative(1.24),
                             font: bold_font,
                             align_x: TextAlignment::Left,
                             align_y: alignment::Vertical::Top,
@@ -285,7 +294,7 @@ impl<P: Paragraph<Font = Font>> State<P> {
                         start_ms: rw.start_ms,
                         end_ms: rw.end_ms.max(rw.start_ms + 30),
                         width: mb.width.min(max_line_w),
-                        height: mb.height.max(font_size * 1.22),
+                        height: mb.height.max(font_size * 1.24),
                         leading_space,
                         trailing_space,
                         breakable_after: trailing_space || non_latin,
@@ -331,7 +340,7 @@ impl<P: Paragraph<Font = Font>> State<P> {
 
                     if rel_x > 0.0 && rel_x + first_lead + cluster_w > max_line_w {
                         rel_x = 0.0;
-                        rel_y += row_h.max(font_size * 1.22) + 2.0;
+                        rel_y += row_h.max(font_size * 1.24) + 2.0;
                         row_h = 0.0;
                     } else if rel_x > 0.0 && preps[0].leading_space {
                         rel_x += space_w;
@@ -353,9 +362,9 @@ impl<P: Paragraph<Font = Font>> State<P> {
                 }
 
                 content_h = if measured_words.is_empty() {
-                    font_size * 1.22
+                    font_size * 1.24
                 } else {
-                    rel_y + row_h.max(font_size * 1.22)
+                    rel_y + row_h.max(font_size * 1.24)
                 };
             }
 
@@ -418,7 +427,7 @@ impl<P: Paragraph<Font = Font>> State<P> {
             });
         }
 
-        self.total_height = cursor_y + BOTTOM_SPACER;
+        self.total_height = cursor_y + bottom_spacer;
     }
 
     fn step_physics(&mut self, doc: &LyricsDocument, pos_ms: u64, resync_gen: u64, viewport_h: f32) {
@@ -457,10 +466,11 @@ impl<P: Paragraph<Font = Font>> State<P> {
         } else {
             // Apple Music staggered wave scroll: each line springs with distance-based lag.
             for (i, sy) in self.line_scroll_y.iter_mut().enumerate() {
-                let dist = active_idx
-                    .map(|a| i.abs_diff(a) as f32)
-                    .unwrap_or(i as f32);
-                let rate = 9.2 / (1.0 + dist * 0.18);
+                let rate = match active_idx {
+                    Some(a) if i >= a => 8.4 / (1.0 + (i - a) as f32 * 0.24),
+                    Some(a) => 9.2 / (1.0 + (a - i) as f32 * 0.16),
+                    None => 8.4 / (1.0 + i as f32 * 0.20),
+                };
                 let k = 1.0 - (-dt * rate).exp();
                 let diff = auto_target - *sy;
                 if diff.abs() < 0.25 {
@@ -476,7 +486,7 @@ impl<P: Paragraph<Font = Font>> State<P> {
                 .unwrap_or(auto_target);
         }
 
-        let focus_k = 1.0 - (-dt * 11.0).exp();
+        let focus_k = 1.0 - (-dt * 10.5).exp();
         for (i, focus) in self.line_focus.iter_mut().enumerate() {
             let target = if doc.sync_level != SyncLevel::Plain && active_idx == Some(i) {
                 1.0
@@ -735,26 +745,31 @@ where
                 let inactive_alpha = if is_plain {
                     0.86
                 } else if is_hovered {
-                    0.62
+                    0.66
                 } else if line.is_background {
-                    0.22
+                    0.20
                 } else if let Some(a_idx) = active_idx {
                     if idx < a_idx {
-                        0.28
+                        match a_idx - idx {
+                            1 => 0.22,
+                            2 => 0.17,
+                            _ => 0.13,
+                        }
                     } else {
                         match idx - a_idx {
-                            1 => 0.34,
-                            2 => 0.27,
-                            _ => 0.21,
+                            1 => 0.30,
+                            2 => 0.24,
+                            3 => 0.19,
+                            _ => 0.15,
                         }
                     }
                 } else {
-                    0.32
+                    0.30
                 };
 
                 let anchor_x = bounds.x + LEFT_INSET;
                 let anchor_y = line_top + line.height * 0.5;
-                let scale = 1.0 + 0.028 * focus;
+                let scale = 1.0 + 0.024 * focus;
                 let xform = if focus > 0.002 {
                     Transformation::translate(anchor_x, anchor_y)
                         * Transformation::scale(scale)
@@ -775,9 +790,9 @@ where
                         }
                     } else if is_active || focus > 0.04 {
                         let sung_alpha =
-                            (0.98 * focus + inactive_alpha * (1.0 - focus)).clamp(0.18, 1.0);
+                            (0.97 * focus + inactive_alpha * (1.0 - focus)).clamp(0.18, 1.0);
                         let unsung_alpha =
-                            (0.32 * focus + inactive_alpha * (1.0 - focus)).clamp(0.16, 0.65);
+                            (0.38 * focus + inactive_alpha * (1.0 - focus)).clamp(0.16, 0.65);
 
                         for w in &line.words {
                             let wx = bounds.x + LEFT_INSET + w.rel_x;
@@ -787,49 +802,62 @@ where
                                 let dur = (w.end_ms.saturating_sub(w.start_ms)).max(1) as f32;
                                 let p = ((self.pos_ms - w.start_ms) as f32 / dur).clamp(0.0, 1.0);
 
-                                // Organic vertical word float matching Apple Music
-                                let lift_amp = if dur >= 450.0 { 4.2 } else { 2.8 };
-                                let lift = (p * PI).sin().powf(0.75) * lift_amp * focus;
-                                wy -= lift;
+                                // Cohesive monotonic rise (held sustained words get a subtle extra breath)
+                                let base_rise = smoothstep(0.0, 1.0, p) * WORD_RISE_PX;
+                                let held_swell = if dur >= 850.0 {
+                                    (p * PI).sin().powf(0.8) * 1.1
+                                } else {
+                                    0.0
+                                };
+                                wy -= (base_rise + held_swell) * focus;
 
-                                // Radiant soft white halo behind the currently glowing syllable/word
-                                let glow_env = (p * PI).sin().powf(0.55);
-                                let glow_alpha = 0.56 * glow_env * focus * edge_fade;
-                                if glow_alpha > 0.02 {
-                                    let glow_w = (w.width * 0.55).clamp(24.0, 56.0);
-                                    let glow_h = (w.height * 0.65).max(16.0);
-                                    let glow_cx = (wx + w.width * p - glow_w * 0.5)
-                                        .clamp(wx - 4.0, wx + w.width - glow_w * 0.4);
-                                    let glow_cy = wy + (w.height - glow_h) * 0.5;
-                                    renderer.fill_quad(
-                                        Quad {
-                                            bounds: Rectangle::new(
-                                                Point::new(glow_cx, glow_cy),
-                                                Size::new(glow_w, glow_h),
-                                            ),
-                                            border: Border {
-                                                radius: 999.0.into(),
-                                                ..Default::default()
-                                            },
-                                            shadow: Shadow {
-                                                color: Color::from_rgba(
-                                                    1.0,
-                                                    1.0,
-                                                    1.0,
-                                                    glow_alpha,
-                                                ),
-                                                offset: Vector::ZERO,
-                                                blur_radius: 26.0,
-                                            },
-                                            snap: false,
-                                        },
-                                        Background::Color(Color::from_rgba(
-                                            1.0,
-                                            1.0,
-                                            1.0,
-                                            0.07 * glow_env * focus * edge_fade,
-                                        )),
-                                    );
+                                // Subtle glyph-shaped text bloom only for long sustained words
+                                let wipe_x = wx + (w.width + 4.0) * p - 1.0;
+                                let glow_env = (p * PI).sin().powf(0.65)
+                                    * ((dur - 700.0) / 700.0).clamp(0.0, 1.0);
+                                if dur >= 750.0 && glow_env * focus * edge_fade > 0.03 {
+                                    let glow_left = (wx - 6.0).floor();
+                                    let glow_right = (wipe_x + 4.0).min(wx + w.width + 6.0);
+                                    if glow_right - glow_left > 0.5 {
+                                        let glow_strip = Rectangle::new(
+                                            Point::new(glow_left, wy - 6.0),
+                                            Size::new(glow_right - glow_left, w.height + 12.0),
+                                        );
+                                        if let Some(glow_clip) = glow_strip.intersection(&bounds) {
+                                            if glow_clip.width > 0.5 && glow_clip.height > 0.5 {
+                                                let inner_alpha =
+                                                    0.13 * glow_env * focus * edge_fade;
+                                                for (ox, oy) in [
+                                                    (-1.4_f32, -1.4),
+                                                    (1.4, -1.4),
+                                                    (-1.4, 1.4),
+                                                    (1.4, 1.4),
+                                                ] {
+                                                    renderer.fill_paragraph(
+                                                        &w.para,
+                                                        Point::new(wx + ox, wy + oy),
+                                                        Color::from_rgba(1.0, 1.0, 1.0, inner_alpha),
+                                                        glow_clip,
+                                                    );
+                                                }
+                                                let outer_alpha =
+                                                    0.065 * glow_env * focus * edge_fade;
+                                                for (ox, oy) in [
+                                                    (-2.8_f32, 0.0),
+                                                    (2.8, 0.0),
+                                                    (0.0, -2.8),
+                                                    (0.0, 2.8),
+                                                ] {
+                                                    renderer.fill_paragraph(
+                                                        &w.para,
+                                                        Point::new(wx + ox, wy + oy),
+                                                        Color::from_rgba(1.0, 1.0, 1.0, outer_alpha),
+                                                        glow_clip,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
 
                                 // Pass 0: Unlit base of the word
@@ -840,23 +868,31 @@ where
                                     bounds,
                                 );
 
-                                // Passes 1-4: Pixel-exact feathered horizontal liquid wipe
-                                let wipe_x = wx + w.width * p;
+                                // Passes 1-6: Smooth feathered horizontal liquid wipe
                                 let clip_top = wy - 4.0;
                                 let clip_h = w.height + 8.0;
+                                let lead_scale = (p * 5.0).clamp(0.0, 1.0);
                                 let feather_passes = [
-                                    (12.0_f32, 0.18_f32 * focus * edge_fade),
-                                    (6.0_f32, 0.26_f32 * focus * edge_fade),
-                                    (2.0_f32, 0.44_f32 * focus * edge_fade),
-                                    (-2.0_f32, sung_alpha * edge_fade),
+                                    (14.0_f32, 0.12_f32),
+                                    (10.0_f32, 0.16_f32),
+                                    (6.0_f32, 0.22_f32),
+                                    (3.0_f32, 0.34_f32),
+                                    (0.5_f32, 0.52_f32),
+                                    (-2.0_f32, sung_alpha),
                                 ];
 
-                                for (right_offset, pass_alpha) in feather_passes {
+                                for (offset, base_a) in feather_passes {
+                                    let pass_alpha = if offset < 0.0 {
+                                        base_a * edge_fade
+                                    } else {
+                                        base_a * focus * edge_fade
+                                    };
                                     if pass_alpha <= 0.01 {
                                         continue;
                                     }
                                     let clip_left = (wx - 2.0).floor();
-                                    let clip_right = wipe_x + right_offset;
+                                    let clip_right =
+                                        (wipe_x + offset * lead_scale).min(wx + w.width + 3.0);
                                     let raw_w = clip_right - clip_left;
                                     if raw_w <= 0.5 {
                                         continue;
@@ -877,13 +913,11 @@ where
                                     }
                                 }
                             } else if self.pos_ms >= w.end_ms {
-                                // Subtle settle easing back from vertical float
-                                let since_end = (self.pos_ms - w.end_ms) as f32;
-                                let settle =
-                                    (1.0 - (since_end / 220.0).clamp(0.0, 1.0)) * 1.4 * focus;
+                                // Keep already-sung words aligned on the risen active baseline;
+                                // the line eases gently back together as focus returns to 0.
                                 renderer.fill_paragraph(
                                     &w.para,
-                                    Point::new(wx, wy - settle),
+                                    Point::new(wx, wy - WORD_RISE_PX * focus),
                                     Color::from_rgba(1.0, 1.0, 1.0, sung_alpha * edge_fade),
                                     bounds,
                                 );
@@ -981,7 +1015,7 @@ fn viewport_edge_fade(item_top: f32, item_height: f32, bounds: Rectangle) -> f32
         return 1.0;
     }
     let center_rel = ((item_top + item_height * 0.5) - bounds.y) / bounds.height;
-    let fade_zone = 0.18;
+    let fade_zone = 0.20;
     let top_t = smoothstep(0.02, fade_zone, center_rel);
     let bottom_t = smoothstep(0.98, 1.0 - fade_zone, center_rel);
     (top_t * bottom_t).clamp(0.0, 1.0)
@@ -1011,7 +1045,7 @@ fn measure_space_width<P: Paragraph<Font = Font>>(font: Font, size: f32) -> f32 
         content: "ab",
         bounds: Size::new(500.0, 200.0),
         size: Pixels(size),
-        line_height: LineHeight::Relative(1.22),
+        line_height: LineHeight::Relative(1.24),
         font,
         align_x: TextAlignment::Left,
         align_y: alignment::Vertical::Top,
@@ -1022,7 +1056,7 @@ fn measure_space_width<P: Paragraph<Font = Font>>(font: Font, size: f32) -> f32 
         content: "a b",
         bounds: Size::new(500.0, 200.0),
         size: Pixels(size),
-        line_height: LineHeight::Relative(1.22),
+        line_height: LineHeight::Relative(1.24),
         font,
         align_x: TextAlignment::Left,
         align_y: alignment::Vertical::Top,
@@ -1032,7 +1066,12 @@ fn measure_space_width<P: Paragraph<Font = Font>>(font: Font, size: f32) -> f32 
     (p_a_b.min_width() - p_ab.min_width()).max(size * 0.25)
 }
 
-fn compute_layout_key(doc: &LyricsDocument, width_px: u32, romanization: bool) -> LayoutKey {
+fn compute_layout_key(
+    doc: &LyricsDocument,
+    width_px: u32,
+    viewport_h_bucket: u32,
+    romanization: bool,
+) -> LayoutKey {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     doc.provider.hash(&mut h);
     for l in &doc.lines {
@@ -1045,6 +1084,7 @@ fn compute_layout_key(doc: &LyricsDocument, width_px: u32, romanization: bool) -
         first_start_ms: doc.lines.first().map(|l| l.start_ms).unwrap_or(0),
         content_hash: h.finish(),
         width_px,
+        viewport_h_bucket,
         romanization,
         sync_is_plain: doc.sync_level == SyncLevel::Plain,
     }
