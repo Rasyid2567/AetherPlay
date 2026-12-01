@@ -15,7 +15,7 @@ use aether_ytm::{fetch_sponsor_segments, is_ytdlp_available, YtmClient};
 use futures_core::Stream;
 use iced::gradient::{self, Linear};
 use iced::keyboard::{self, key::Named};
-use iced::widget::{column, container, operation, row, space, stack, Id};
+use iced::widget::{column, container, operation, row, space, stack, text, Id};
 use iced::{
     event, time, window, Background, Color, Degrees, Element, Length, Padding, Size, Subscription,
     Task, Theme,
@@ -1046,33 +1046,37 @@ impl AetherApp {
                 pal,
             );
 
-            let docked_bar = container(ui::player_bar::view(
-                active_track,
-                &self.thumbs,
-                self.clock.is_playing,
-                self.clock.is_buffering,
-                pos_secs,
-                dur_secs,
-                self.settings.volume,
-                self.muted,
-                self.shuffle,
-                self.repeat,
-                &self.page,
-                self.queue_open,
-                self.toast.as_ref().map(|(s, _)| s.as_str()),
-                pal,
-            ))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_y(iced::alignment::Vertical::Bottom)
-            .padding(Padding {
-                top: 0.0,
-                right: 14.0,
-                bottom: 14.0,
-                left: 14.0,
-            });
+            if let Some(track) = active_track {
+                let docked_bar = container(ui::player_bar::view(
+                    track,
+                    &self.thumbs,
+                    self.clock.is_playing,
+                    self.clock.is_buffering,
+                    pos_secs,
+                    dur_secs,
+                    self.settings.volume,
+                    self.muted,
+                    self.shuffle,
+                    self.repeat,
+                    &self.page,
+                    self.queue_open,
+                    self.toast.as_ref().map(|(s, _)| s.as_str()),
+                    pal,
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(iced::alignment::Vertical::Bottom)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 14.0,
+                    bottom: 14.0,
+                    left: 14.0,
+                });
 
-            stack![lyrics_pane, docked_bar].into()
+                stack![lyrics_pane, docked_bar].into()
+            } else {
+                lyrics_pane
+            }
         } else {
             let page_content: Element<'_, Message> = match &self.page {
                 Page::Home => ui::home::view(
@@ -1175,33 +1179,36 @@ impl AetherApp {
             ]
             .height(Length::Fill);
 
-            let shell = column![
-                main_area,
-                container(ui::player_bar::view(
-                    active_track,
-                    &self.thumbs,
-                    self.clock.is_playing,
-                    self.clock.is_buffering,
-                    pos_secs,
-                    dur_secs,
-                    self.settings.volume,
-                    self.muted,
-                    self.shuffle,
-                    self.repeat,
-                    &self.page,
-                    self.queue_open,
-                    self.toast.as_ref().map(|(s, _)| s.as_str()),
-                    pal,
-                ))
-                .padding(Padding {
-                    top: 0.0,
-                    right: 12.0,
-                    bottom: 12.0,
-                    left: 12.0,
-                }),
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill);
+            let mut shell = column![main_area]
+                .width(Length::Fill)
+                .height(Length::Fill);
+
+            if let Some(track) = active_track {
+                shell = shell.push(
+                    container(ui::player_bar::view(
+                        track,
+                        &self.thumbs,
+                        self.clock.is_playing,
+                        self.clock.is_buffering,
+                        pos_secs,
+                        dur_secs,
+                        self.settings.volume,
+                        self.muted,
+                        self.shuffle,
+                        self.repeat,
+                        &self.page,
+                        self.queue_open,
+                        self.toast.as_ref().map(|(s, _)| s.as_str()),
+                        pal,
+                    ))
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 12.0,
+                        bottom: 12.0,
+                        left: 12.0,
+                    }),
+                );
+            }
 
             // Liner's calm atmospheric cover-art backdrop gradient on the main shell;
             // the animated wgpu ambient mesh shader activates specifically in Lyrics view.
@@ -1221,7 +1228,28 @@ impl AetherApp {
                     })
                     .into();
 
-            stack![backdrop, shell].into()
+            let mut layers = stack![backdrop, shell];
+            if active_track.is_none() {
+                if let Some((msg, _)) = &self.toast {
+                    let toast_overlay = container(
+                        container(
+                            text(msg.clone())
+                                .size(12)
+                                .font(theme::font_medium())
+                                .color(pal.text),
+                        )
+                        .padding([7, 14])
+                        .style(theme::toast_pill(pal)),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Right)
+                    .align_y(iced::alignment::Vertical::Bottom)
+                    .padding(18);
+                    layers = layers.push(toast_overlay);
+                }
+            }
+            layers.into()
         };
 
         if self.quick_search_open {

@@ -9,7 +9,7 @@ use crate::ui::{artwork_box, icon, Icon};
 
 #[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
-    track: Option<&Track>,
+    track: &Track,
     thumbs: &ThumbCache,
     is_playing: bool,
     is_buffering: bool,
@@ -24,89 +24,64 @@ pub fn view<'a>(
     toast: Option<&str>,
     pal: AetherPalette,
 ) -> Element<'a, Message> {
-    let left: Element<'a, Message> = if let Some(t) = track {
-        let thumb = artwork_box(
-            thumbs,
-            t.thumbnail_url.as_deref(),
-            ThumbSize::Small256,
-            52.0,
-            10.0,
-            pal,
-        );
-        let subtitle = if is_buffering {
-            "Buffering audio...".to_string()
-        } else {
-            t.artist_display()
-        };
-
-        let (title_txt, title_shaping) = theme::safe_text(&t.title);
-        let (sub_txt, sub_shaping) = theme::safe_text(&subtitle);
-        let track_info = button(
-            row![
-                thumb,
-                column![
-                    text(title_txt)
-                        .size(14)
-                        .font(theme::font_semibold())
-                        .shaping(title_shaping)
-                        .color(pal.text),
-                    text(sub_txt)
-                        .size(12)
-                        .shaping(sub_shaping)
-                        .color(pal.text_secondary),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        )
-        .padding([4, 6])
-        .style(theme::subtle_button(pal))
-        .on_press(Message::ToggleLyricsFullscreen);
-
-        if let Some(msg) = toast {
-            row![
-                container(track_info).width(Length::FillPortion(2)),
-                container(
-                    text(msg.to_string())
-                        .size(11)
-                        .font(theme::font_medium())
-                        .color(pal.text),
-                )
-                .padding([4, 10])
-                .style(theme::toast_pill(pal)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .width(Length::FillPortion(3))
-            .into()
-        } else {
-            container(track_info).width(Length::FillPortion(3)).into()
-        }
+    let thumb = artwork_box(
+        thumbs,
+        track.thumbnail_url.as_deref(),
+        ThumbSize::Small256,
+        52.0,
+        10.0,
+        pal,
+    );
+    let subtitle = if is_buffering {
+        "Buffering audio...".to_string()
     } else {
+        track.artist_display()
+    };
+
+    let (title_txt, title_shaping) = theme::safe_text(&track.title);
+    let (sub_txt, sub_shaping) = theme::safe_text(&subtitle);
+    let track_info = button(
         row![
-            container(icon(Icon::Logo, 20.0, pal.text_muted))
-                .width(Length::Fixed(52.0))
-                .height(Length::Fixed(52.0))
-                .center_x(Length::Fixed(52.0))
-                .center_y(Length::Fixed(52.0))
-                .style(theme::card_container(pal)),
+            thumb,
             column![
-                text("Ready to play")
+                text(title_txt)
                     .size(14)
                     .font(theme::font_semibold())
-                    .color(pal.text_secondary),
-                text("Press Ctrl+K or pick a track")
+                    .shaping(title_shaping)
+                    .color(pal.text),
+                text(sub_txt)
                     .size(12)
-                    .color(pal.text_muted),
+                    .shaping(sub_shaping)
+                    .color(pal.text_secondary),
             ]
-            .spacing(2),
+            .spacing(2)
+            .width(Length::Fill),
         ]
         .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .padding([4, 6])
+    .style(theme::subtle_button(pal))
+    .on_press(Message::ToggleLyricsFullscreen);
+
+    let left: Element<'a, Message> = if let Some(msg) = toast {
+        row![
+            container(track_info).width(Length::FillPortion(2)),
+            container(
+                text(msg.to_string())
+                    .size(11)
+                    .font(theme::font_medium())
+                    .color(pal.text),
+            )
+            .padding([4, 10])
+            .style(theme::toast_pill(pal)),
+        ]
+        .spacing(10)
         .align_y(Alignment::Center)
         .width(Length::FillPortion(3))
         .into()
+    } else {
+        container(track_info).width(Length::FillPortion(3)).into()
     };
 
     let repeat_icon = match repeat {
@@ -158,15 +133,18 @@ pub fn view<'a>(
     .spacing(10)
     .align_y(Alignment::Center);
 
-    let max_dur = dur_secs.max(1.0);
-    let clamped_pos = pos_secs.clamp(0.0, max_dur);
+    let (slider_max, slider_val) = if dur_secs > 0.0 {
+        (dur_secs, pos_secs.clamp(0.0, dur_secs))
+    } else {
+        (1.0, 0.0)
+    };
 
     let progress_row = row![
-        text(format_duration(clamped_pos as u64))
+        text(format_duration(pos_secs.max(0.0) as u64))
             .size(11)
             .font(theme::font_medium())
             .color(pal.text_muted),
-        slider(0.0..=max_dur, clamped_pos, Message::SeekChanged)
+        slider(0.0..=slider_max, slider_val, Message::SeekChanged)
             .on_release(Message::SeekReleased)
             .step(0.25)
             .style(theme::slim_slider(pal))
