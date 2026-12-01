@@ -1575,7 +1575,9 @@ impl AetherApp {
                 Task::none()
             }
             AudioEvent::Error(err) => {
+                self.clock.set_playing(false);
                 self.clock.set_buffering(false);
+                self.sync_mpris(false);
                 self.show_toast(&err);
                 Task::none()
             }

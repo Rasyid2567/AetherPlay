@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::OnceLock;
 
@@ -7,8 +8,8 @@ use serde_json::{json, Value};
 use tokio::process::Command;
 
 use crate::client::{
-    ClientProfile, YtmClient, PROFILE_ANDROID_MUSIC, PROFILE_ANDROID_VR, PROFILE_IOS,
-    PROFILE_TV_EMBEDDED,
+    ClientProfile, YtmClient, PROFILE_ANDROID, PROFILE_ANDROID_MUSIC, PROFILE_ANDROID_VR,
+    PROFILE_IOS, PROFILE_VISIONOS,
 };
 
 /// Resolved direct audio-only stream URL and playback metadata.
@@ -29,31 +30,51 @@ struct AudioCandidate {
     bitrate: u64,
 }
 
-/// Checks once whether `yt-dlp` binary is installed in PATH.
-pub fn is_ytdlp_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        StdCommand::new("yt-dlp")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+fn find_ytdlp_bin() -> Option<&'static Path> {
+    static BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let mut candidates = vec![PathBuf::from("yt-dlp")];
+        if let Ok(home) = std::env::var("HOME") {
+            candidates.push(Path::new(&home).join(".local/bin/yt-dlp"));
+        }
+        candidates.push(PathBuf::from("/usr/bin/yt-dlp"));
+
+        for bin in candidates {
+            let runnable = StdCommand::new(&bin)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if runnable {
+                return Some(bin);
+            }
+        }
+        None
     })
+    .as_deref()
+}
+
+/// Checks once whether `yt-dlp` binary is installed in PATH or standard user bin paths.
+pub fn is_ytdlp_available() -> bool {
+    find_ytdlp_bin().is_some()
 }
 
 impl YtmClient {
-    /// Resolves a strict audio-only stream URL using InnerTube mobile/VR clients,
+    /// Resolves a verified, playable audio-only stream URL using InnerTube clients,
     /// falling back optionally to `yt-dlp` if installed.
     pub async fn resolve_audio_stream(
         &self,
         video_id: &str,
         quality: AudioQuality,
     ) -> Result<ResolvedStream> {
-        let profiles: [&ClientProfile; 4] = [
+        let _ = self.ensure_visitor_data().await;
+
+        let profiles: [&ClientProfile; 5] = [
+            &PROFILE_VISIONOS,
+            &PROFILE_ANDROID,
             &PROFILE_ANDROID_VR,
             &PROFILE_IOS,
             &PROFILE_ANDROID_MUSIC,
-            &PROFILE_TV_EMBEDDED,
         ];
 
         let mut errors = Vec::new();
@@ -69,8 +90,11 @@ impl YtmClient {
 
         if is_ytdlp_available() {
             tracing::info!("All InnerTube profiles failed for {video_id}, trying yt-dlp fallback");
-            if let Ok(stream) = resolve_via_ytdlp(video_id, quality).await {
-                return Ok(stream);
+            match resolve_via_ytdlp(video_id, quality).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => {
+                    errors.push(format!("yt-dlp: {err}"));
+                }
             }
         }
 
@@ -113,6 +137,20 @@ impl YtmClient {
         let candidates = extract_audio_candidates(adaptive);
         let chosen = select_audio_candidate(&candidates, quality)
             .context("No direct audio-only adaptive format returned")?;
+
+        // Verify the stream URL is actually readable before handing it to libmpv
+        // (catches HTTP 403 PO-token traps on IOS/ANDROID_VR immediately).
+        let probe = self
+            .http()
+            .head(&chosen.url)
+            .header("User-Agent", profile.user_agent)
+            .header("Connection", "close")
+            .send()
+            .await
+            .context("Stream playability probe failed")?;
+        if !probe.status().is_success() {
+            anyhow::bail!("Stream URL rejected with HTTP {}", probe.status());
+        }
 
         Ok(ResolvedStream {
             url: chosen.url.clone(),
@@ -199,12 +237,13 @@ fn select_audio_candidate<'a>(
 }
 
 async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<ResolvedStream> {
+    let bin = find_ytdlp_bin().context("yt-dlp not found")?;
     let fmt = match quality {
         AudioQuality::Low => "worstaudio[ext=webm]/worstaudio/bestaudio",
         _ => "bestaudio[ext=webm]/bestaudio/best",
     };
     let watch_url = format!("https://music.youtube.com/watch?v={video_id}");
-    let output = Command::new("yt-dlp")
+    let output = Command::new(bin)
         .args(["-f", fmt, "--no-playlist", "--no-warnings", "-g", &watch_url])
         .output()
         .await?;
@@ -230,7 +269,7 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
         url,
         mime_type: "audio/webm".to_string(),
         bitrate: 160_000,
-        user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36".to_string(),
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36".to_string(),
         client_used: "yt-dlp".to_string(),
     })
 }
@@ -257,5 +296,35 @@ mod tests {
 
         let low = select_audio_candidate_from_json(&formats, AudioQuality::Low).unwrap();
         assert_eq!(low.0, 249);
+    }
+
+    #[tokio::test]
+    #[ignore = "live network stream verification"]
+    async fn live_resolves_and_probes_playable_audio_stream() {
+        let client = YtmClient::new().expect("YtmClient::new");
+        let stream = client
+            .resolve_audio_stream("BVR3k32x9h0", AudioQuality::Auto)
+            .await
+            .expect("resolve_audio_stream");
+
+        println!(
+            "Resolved via {} | mime={} | bitrate={}",
+            stream.client_used, stream.mime_type, stream.bitrate
+        );
+        assert!(stream.mime_type.starts_with("audio/"));
+
+        let head = client
+            .http()
+            .head(&stream.url)
+            .header("User-Agent", &stream.user_agent)
+            .header("Connection", "close")
+            .send()
+            .await
+            .expect("HEAD stream");
+        assert!(
+            head.status().as_u16() == 200 || head.status().as_u16() == 206,
+            "expected HTTP 200/206, got {}",
+            head.status()
+        );
     }
 }

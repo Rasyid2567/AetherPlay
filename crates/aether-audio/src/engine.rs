@@ -211,6 +211,7 @@ fn build_mpv(initial_volume: f64) -> Result<MpvInstance> {
         ("cache", "yes"),
         ("demuxer-max-bytes", "24MiB"),
         ("demuxer-max-back-bytes", "8MiB"),
+        ("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5"),
         ("audio-client-name", "AetherPlay"),
     ] {
         mpv.set_option_string(k, v)?;

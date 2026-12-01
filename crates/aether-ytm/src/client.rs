@@ -43,11 +43,37 @@ pub const PROFILE_WEB_REMIX: ClientProfile = ClientProfile {
     use_yt_domain: false,
 };
 
+pub const PROFILE_VISIONOS: ClientProfile = ClientProfile {
+    name: "VISIONOS",
+    version: "1.02",
+    client_id: "101",
+    user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+    sdk_version: None,
+    os_name: Some("visionOS"),
+    os_version: Some("26.5.23O471"),
+    device_make: Some("Apple"),
+    device_model: Some("RealityDevice17,1"),
+    use_yt_domain: true,
+};
+
+pub const PROFILE_ANDROID: ClientProfile = ClientProfile {
+    name: "ANDROID",
+    version: "20.10.38",
+    client_id: "3",
+    user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+    sdk_version: Some(34),
+    os_name: Some("Android"),
+    os_version: Some("14"),
+    device_make: None,
+    device_model: None,
+    use_yt_domain: true,
+};
+
 pub const PROFILE_ANDROID_VR: ClientProfile = ClientProfile {
     name: "ANDROID_VR",
-    version: "1.61.48",
+    version: "1.65.10",
     client_id: "28",
-    user_agent: "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
     sdk_version: Some(32),
     os_name: Some("Android"),
     os_version: Some("12L"),
@@ -58,12 +84,12 @@ pub const PROFILE_ANDROID_VR: ClientProfile = ClientProfile {
 
 pub const PROFILE_IOS: ClientProfile = ClientProfile {
     name: "IOS",
-    version: "20.03.02",
+    version: "21.26.4",
     client_id: "5",
-    user_agent: "com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_2_1 like Mac OS X;)",
+    user_agent: "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
     sdk_version: None,
     os_name: Some("iPhone"),
-    os_version: Some("18.2.1.22C161"),
+    os_version: Some("18.3.2.22D82"),
     device_make: Some("Apple"),
     device_model: Some("iPhone16,2"),
     use_yt_domain: true,
@@ -99,6 +125,7 @@ pub const PROFILE_TV_EMBEDDED: ClientProfile = ClientProfile {
 pub struct YtmClient {
     http: reqwest::Client,
     auth: RwLock<AuthHeaders>,
+    visitor_data: RwLock<Option<String>>,
 }
 
 impl YtmClient {
@@ -112,6 +139,7 @@ impl YtmClient {
         Ok(Self {
             http,
             auth: RwLock::new(AuthHeaders::default()),
+            visitor_data: RwLock::new(None),
         })
     }
 
@@ -125,7 +153,52 @@ impl YtmClient {
         }
     }
 
-    pub(crate) fn build_context(profile: &ClientProfile) -> Value {
+    fn cached_visitor_data(&self) -> Option<String> {
+        self.visitor_data.read().ok().and_then(|g| g.clone())
+    }
+
+    fn store_visitor_data(&self, vd: &str) {
+        if vd.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.visitor_data.write() {
+            *guard = Some(vd.to_string());
+        }
+    }
+
+    /// Ensures a session `visitorData` token is cached (needed by `VISIONOS` / InnerTube `player`).
+    pub async fn ensure_visitor_data(&self) -> Option<String> {
+        if let Some(vd) = self.cached_visitor_data() {
+            return Some(vd);
+        }
+
+        let body = json!({
+            "context": Self::build_context(&PROFILE_WEB_REMIX, None),
+        });
+        let resp = self
+            .http
+            .post(format!("{INNERTUBE_BASE}/visitor_id?prettyPrint=false"))
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .json(&body)
+            .send()
+            .await
+            .ok()?;
+
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: Value = resp.json().await.ok()?;
+        let vd = val
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)?
+            .to_string();
+        self.store_visitor_data(&vd);
+        Some(vd)
+    }
+
+    pub(crate) fn build_context(profile: &ClientProfile, visitor_data: Option<&str>) -> Value {
         let mut client = json!({
             "clientName": profile.name,
             "clientVersion": profile.version,
@@ -151,6 +224,12 @@ impl YtmClient {
         if profile.name == "WEB_REMIX" {
             client["platform"] = json!("DESKTOP");
         }
+        if profile.name == "VISIONOS" {
+            client["userAgent"] = json!(profile.user_agent);
+        }
+        if let Some(vd) = visitor_data {
+            client["visitorData"] = json!(vd);
+        }
         json!({ "client": client })
     }
 
@@ -166,9 +245,13 @@ impl YtmClient {
             INNERTUBE_BASE
         };
         let url = format!("{base}/{endpoint}?prettyPrint=false");
+        let vd = self.cached_visitor_data();
 
         if let Some(obj) = body.as_object_mut() {
-            obj.insert("context".to_string(), Self::build_context(profile));
+            obj.insert(
+                "context".to_string(),
+                Self::build_context(profile, vd.as_deref()),
+            );
         }
 
         let mut req = self
@@ -178,6 +261,10 @@ impl YtmClient {
             .header("User-Agent", profile.user_agent)
             .header("X-YouTube-Client-Name", profile.client_id)
             .header("X-YouTube-Client-Version", profile.version);
+
+        if let Some(vd) = &vd {
+            req = req.header("X-Goog-Visitor-Id", vd);
+        }
 
         if profile.name == "WEB_REMIX" {
             req = req
@@ -213,7 +300,14 @@ impl YtmClient {
             anyhow::bail!("InnerTube {endpoint} ({}) returned HTTP {status}: {}", profile.name, &text[..text.len().min(280)]);
         }
 
-        serde_json::from_str(&text)
-            .with_context(|| format!("Failed to decode InnerTube JSON from {endpoint}"))
+        let val: Value = serde_json::from_str(&text)
+            .with_context(|| format!("Failed to decode InnerTube JSON from {endpoint}"))?;
+        if let Some(resp_vd) = val
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+        {
+            self.store_visitor_data(resp_vd);
+        }
+        Ok(val)
     }
 }
