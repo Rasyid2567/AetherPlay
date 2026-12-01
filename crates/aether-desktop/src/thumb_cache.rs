@@ -1,12 +1,19 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use aether_core::{extract_palette_from_bytes, AccentPalette};
 use iced::widget::image::Handle;
 use image::imageops::FilterType;
+use tokio::sync::Semaphore;
+
+static DECODE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn decode_semaphore() -> &'static Arc<Semaphore> {
+    DECODE_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(2)))
+}
 
 /// Target thumbnail dimensions keeping GPU texture memory strictly bounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -47,7 +54,7 @@ pub struct LoadedThumb {
     pub palette: Option<AccentPalette>,
 }
 
-/// Bounded in-memory LRU (`max_entries = 48`) + persistent disk cache for album artwork.
+/// Bounded in-memory LRU (`max_entries = 28`) + persistent disk cache for album artwork.
 pub struct ThumbCache {
     dir: PathBuf,
     http: reqwest::Client,
@@ -63,12 +70,13 @@ impl ThumbCache {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(2)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             dir,
             http,
-            max_entries: 48,
+            max_entries: 28,
             entries: HashMap::new(),
             order: VecDeque::new(),
             disk_paths: HashMap::new(),
@@ -144,6 +152,10 @@ impl ThumbCache {
         });
     }
 
+    pub fn inflight_is_empty(&self) -> bool {
+        self.inflight.is_empty()
+    }
+
     fn touch(&mut self, key: &ThumbKey) {
         self.order.retain(|k| k != key);
         self.order.push_back(key.clone());
@@ -162,52 +174,63 @@ pub async fn fetch_and_decode_thumb(
     size: ThumbSize,
 ) -> Option<LoadedThumb> {
     let disk_path = disk_path_for(&dir, &url, size);
-    let raw_bytes = if let Ok(existing) = tokio::fs::read(&disk_path).await {
-        existing
+    let extract_pal = size == ThumbSize::Large600;
+    let target_px = size.pixels();
+
+    let (rgba, width, height, palette) = if let Ok(existing) = tokio::fs::read(&disk_path).await {
+        let _permit = decode_semaphore().acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let img = image::load_from_memory(&existing).ok()?;
+            let resized = if img.width() > target_px || img.height() > target_px {
+                img.resize_to_fill(target_px, target_px, FilterType::Triangle)
+            } else {
+                img
+            };
+            let palette = if extract_pal {
+                extract_palette_from_bytes(&existing)
+            } else {
+                None
+            };
+            let rgba8 = resized.to_rgba8();
+            let (w, h) = rgba8.dimensions();
+            Some((rgba8.into_raw(), w, h, palette))
+        })
+        .await
+        .ok()??
     } else {
         let resp = http.get(&url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
         let bytes = resp.bytes().await.ok()?.to_vec();
-        // Resize off-thread before caching to disk to keep thumbnail disk footprint tiny.
-        let target_px = size.pixels();
         let disk_path_clone = disk_path.clone();
-        let encoded = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
+        let _permit = decode_semaphore().acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
             let decoded = image::load_from_memory(&bytes).ok()?;
             let resized = decoded.resize_to_fill(target_px, target_px, FilterType::Triangle);
             let mut out = Vec::new();
-            resized
+            if resized
                 .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-                .ok()?;
-            let _ = std::fs::write(&disk_path_clone, &out);
-            Some(out)
+                .is_ok()
+            {
+                let _ = std::fs::write(&disk_path_clone, &out);
+            }
+            let palette = if extract_pal {
+                if !out.is_empty() {
+                    extract_palette_from_bytes(&out)
+                } else {
+                    extract_palette_from_bytes(&bytes)
+                }
+            } else {
+                None
+            };
+            let rgba8 = resized.to_rgba8();
+            let (w, h) = rgba8.dimensions();
+            Some((rgba8.into_raw(), w, h, palette))
         })
         .await
-        .ok()??;
-        encoded
+        .ok()??
     };
-
-    let extract_pal = size == ThumbSize::Large600;
-    let target_px = size.pixels();
-    let (rgba, width, height, palette) = tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&raw_bytes).ok()?;
-        let resized = if img.width() > target_px || img.height() > target_px {
-            img.resize_to_fill(target_px, target_px, FilterType::Triangle)
-        } else {
-            img
-        };
-        let palette = if extract_pal {
-            extract_palette_from_bytes(&raw_bytes)
-        } else {
-            None
-        };
-        let rgba8 = resized.to_rgba8();
-        let (w, h) = rgba8.dimensions();
-        Some((rgba8.into_raw(), w, h, palette))
-    })
-    .await
-    .ok()??;
 
     Some(LoadedThumb {
         url,

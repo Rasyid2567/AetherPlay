@@ -480,7 +480,7 @@ impl AetherApp {
                             .iter()
                             .flat_map(|s| s.items.iter().take(14))
                             .filter_map(shelf_thumb_url)
-                            .take(24)
+                            .take(18)
                             .collect();
                         self.home_sections = sections;
                         self.home_error = None;
@@ -580,7 +580,7 @@ impl AetherApp {
                         let mut urls: Vec<String> = res
                             .tracks
                             .iter()
-                            .take(20)
+                            .take(16)
                             .filter_map(|t| t.thumbnail_url.clone())
                             .collect();
                         urls.extend(
@@ -588,7 +588,7 @@ impl AetherApp {
                                 .iter()
                                 .chain(res.artists.iter())
                                 .chain(res.playlists.iter())
-                                .take(24)
+                                .take(16)
                                 .filter_map(shelf_thumb_url),
                         );
                         self.search_results = res;
@@ -918,6 +918,9 @@ impl AetherApp {
                     }
                 } else {
                     self.thumbs.clear_inflight(&url, size);
+                }
+                if self.thumbs.inflight_is_empty() {
+                    crate::trim_heap();
                 }
                 Task::none()
             }

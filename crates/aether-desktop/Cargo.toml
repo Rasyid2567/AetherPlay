@@ -14,6 +14,7 @@ bytemuck.workspace = true
 futures-core.workspace = true
 iced.workspace = true
 image.workspace = true
+libc.workspace = true
 mpris-server.workspace = true
 reqwest.workspace = true
 serde.workspace = true
