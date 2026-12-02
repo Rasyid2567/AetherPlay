@@ -9,6 +9,7 @@ aether-audio = { path = "../aether-audio" }
 aether-core = { path = "../aether-core" }
 aether-lyrics = { path = "../aether-lyrics" }
 aether-ytm = { path = "../aether-ytm" }
+ab_glyph.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
 futures-core.workspace = true

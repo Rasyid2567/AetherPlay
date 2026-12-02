@@ -1,5 +1,6 @@
 pub mod apple_lyrics_widget;
 pub mod detail;
+pub mod glyph_sprites;
 pub mod home;
 pub mod lyrics_shader;
 pub mod lyrics_view;

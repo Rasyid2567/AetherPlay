@@ -17,8 +17,8 @@ use iced::gradient::{self, Linear};
 use iced::keyboard::{self, key::Named};
 use iced::widget::{column, container, operation, row, space, stack, text, Id};
 use iced::{
-    event, time, window, Background, Color, Degrees, Element, Length, Padding, Size, Subscription,
-    Task, Theme,
+    event, window, Background, Color, Degrees, Element, Length, Padding, Size, Subscription, Task,
+    Theme,
 };
 use tokio::sync::mpsc;
 
@@ -342,7 +342,7 @@ impl AetherApp {
             || self.toast.is_some();
 
         let tick_sub = if needs_tick {
-            time::every(Duration::from_millis(16)).map(Message::AnimationTick)
+            window::frames().map(Message::AnimationTick)
         } else {
             Subscription::none()
         };
@@ -1431,7 +1431,7 @@ impl AetherApp {
     fn handle_audio_event(&mut self, ev: AudioEvent) -> Task<Message> {
         match ev {
             AudioEvent::Position(pos) => {
-                self.clock.update_position(pos);
+                self.clock.sync_from_audio(pos);
                 self.mpris.update_position_silent(pos);
 
                 // SponsorBlock auto-skip check

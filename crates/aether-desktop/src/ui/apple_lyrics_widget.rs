@@ -1,5 +1,4 @@
 use std::hash::{Hash, Hasher};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use aether_lyrics::{LyricLine, LyricWord, LyricsDocument, SyncLevel};
@@ -15,11 +14,12 @@ use iced::mouse;
 use iced::widget::image::Handle as ImageHandle;
 use iced::{
     alignment, Background, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle,
-    Shadow, Size, Theme, Transformation, Vector,
+    Shadow, Size, Theme, Vector,
 };
 
 use crate::message::Message;
 use crate::theme::{self, AetherPalette};
+use crate::ui::glyph_sprites::{GlyphSpriteAtlas, SpriteCharPlacement};
 
 const MAIN_FONT_SIZE: f32 = 34.0;
 const BG_FONT_SIZE: f32 = 21.0;
@@ -55,16 +55,10 @@ pub struct AppleLyricsWidget<'a> {
 }
 
 #[derive(Clone)]
-struct MeasuredGlyph<P> {
-    para: P,
-    rel_x: f32,
-    width: f32,
-}
-
-#[derive(Clone)]
 struct MeasuredWord<P> {
-    para: P,
-    glyphs: Vec<MeasuredGlyph<P>>,
+    para: Option<P>,
+    sprite_chars: Vec<SpriteCharPlacement>,
+    font_scale: f32,
     start_ms: u64,
     end_ms: u64,
     rel_x: f32,
@@ -113,7 +107,7 @@ struct State<P> {
     last_frame: Instant,
     hovered_line: Option<usize>,
     last_viewport_h: f32,
-    glow_alloc: Option<adv_image::Allocation>,
+    glyph_atlas: Option<GlyphSpriteAtlas>,
 }
 
 impl<P> Default for State<P> {
@@ -132,19 +126,20 @@ impl<P> Default for State<P> {
             last_frame: Instant::now(),
             hovered_line: None,
             last_viewport_h: 520.0,
-            glow_alloc: None,
+            glyph_atlas: GlyphSpriteAtlas::load_default(MAIN_FONT_SIZE),
         }
     }
 }
 
 impl<P: Paragraph<Font = Font>> State<P> {
-    fn ensure_layout(
+    fn ensure_layout<R: adv_image::Renderer<Handle = ImageHandle>>(
         &mut self,
         doc: &LyricsDocument,
         avail_width: f32,
         romanization: bool,
         pos_ms: u64,
         viewport_h: f32,
+        renderer: &R,
     ) {
         let width_px = avail_width.round().max(240.0) as u32;
         let viewport_h_bucket = ((viewport_h / 24.0).round() as u32).max(8);
@@ -152,7 +147,7 @@ impl<P: Paragraph<Font = Font>> State<P> {
         let rebuilt = self.cache_key.as_ref() != Some(&key);
 
         if rebuilt {
-            self.rebuild_layout(doc, width_px as f32, viewport_h, romanization);
+            self.rebuild_layout(doc, width_px as f32, viewport_h, romanization, renderer);
             self.cache_key = Some(key);
 
             let active_idx = doc.active_line_index(pos_ms);
@@ -167,12 +162,13 @@ impl<P: Paragraph<Font = Font>> State<P> {
         }
     }
 
-    fn rebuild_layout(
+    fn rebuild_layout<R: adv_image::Renderer<Handle = ImageHandle>>(
         &mut self,
         doc: &LyricsDocument,
         avail_width: f32,
         viewport_h: f32,
         romanization: bool,
+        renderer: &R,
     ) {
         self.lines.clear();
         let max_line_w = (avail_width - LEFT_INSET - 24.0).clamp(220.0, 580.0);
@@ -181,8 +177,16 @@ impl<P: Paragraph<Font = Font>> State<P> {
         let bold_font = theme::font_bold();
         let roman_font = theme::font_medium();
 
-        let main_space_w = measure_space_width::<P>(bold_font, MAIN_FONT_SIZE);
-        let bg_space_w = measure_space_width::<P>(bold_font, BG_FONT_SIZE);
+        let main_space_w = self
+            .glyph_atlas
+            .as_ref()
+            .map(|a| a.space_width(MAIN_FONT_SIZE))
+            .unwrap_or_else(|| measure_space_width::<P>(bold_font, MAIN_FONT_SIZE));
+        let bg_space_w = self
+            .glyph_atlas
+            .as_ref()
+            .map(|a| a.space_width(BG_FONT_SIZE))
+            .unwrap_or_else(|| measure_space_width::<P>(bold_font, BG_FONT_SIZE));
 
         let is_plain = doc.sync_level == SyncLevel::Plain;
         let mut cursor_y = top_spacer;
@@ -248,8 +252,9 @@ impl<P: Paragraph<Font = Font>> State<P> {
                 };
 
                 struct WordPrep<P> {
-                    para: P,
-                    glyphs: Vec<MeasuredGlyph<P>>,
+                    para: Option<P>,
+                    sprite_chars: Vec<SpriteCharPlacement>,
+                    font_scale: f32,
                     start_ms: u64,
                     end_ms: u64,
                     width: f32,
@@ -276,20 +281,32 @@ impl<P: Paragraph<Font = Font>> State<P> {
                     }
 
                     let (word_txt, shaping) = theme::safe_text(trimmed);
-                    let mut para = P::with_text(Text {
-                        content: word_txt.as_str(),
-                        bounds: Size::new(max_line_w, f32::INFINITY),
-                        size: Pixels(font_size),
-                        line_height: LineHeight::Relative(1.24),
-                        font: bold_font,
-                        align_x: TextAlignment::Left,
-                        align_y: alignment::Vertical::Top,
-                        shaping,
-                        wrapping: Wrapping::None,
+                    let non_latin = theme::has_non_latin_script(trimmed);
+                    let font_scale = font_size / MAIN_FONT_SIZE;
+                    let need_glow =
+                        !line.is_background && rw.end_ms.saturating_sub(rw.start_ms) >= 400;
+
+                    let sprite_measure = self.glyph_atlas.as_mut().and_then(|atlas| {
+                        if !atlas.supports_word(&word_txt) {
+                            return None;
+                        }
+                        let (sw, sh, chars) = atlas.measure_word(&word_txt, font_size);
+                        if sw <= max_line_w && !chars.is_empty() {
+                            for sc in &chars {
+                                atlas.ensure_char_loaded(sc.ch, need_glow, renderer);
+                            }
+                            Some((chars, sw, sh))
+                        } else {
+                            None
+                        }
                     });
-                    let fits_single_line = para.min_width() <= max_line_w;
-                    if !fits_single_line {
-                        para = P::with_text(Text {
+
+                    let (para_opt, sprite_chars, width, height) = if let Some((chars, sw, sh)) =
+                        sprite_measure
+                    {
+                        (None, chars, sw, sh)
+                    } else {
+                        let mut para = P::with_text(Text {
                             content: word_txt.as_str(),
                             bounds: Size::new(max_line_w, f32::INFINITY),
                             size: Pixels(font_size),
@@ -298,29 +315,38 @@ impl<P: Paragraph<Font = Font>> State<P> {
                             align_x: TextAlignment::Left,
                             align_y: alignment::Vertical::Top,
                             shaping,
-                            wrapping: Wrapping::WordOrGlyph,
+                            wrapping: Wrapping::None,
                         });
-                    }
-                    let mb = para.min_bounds();
-                    let non_latin = theme::has_non_latin_script(trimmed);
-                    let word_dur = rw.end_ms.saturating_sub(rw.start_ms);
-                    let glyphs = if !line.is_background
-                        && word_dur >= 360
-                        && word_txt.chars().count() >= 2
-                        && fits_single_line
-                        && is_splittable_latin(&word_txt)
-                    {
-                        measure_word_glyphs::<P>(&word_txt, bold_font, font_size, max_line_w)
-                    } else {
-                        Vec::new()
+                        if para.min_width() > max_line_w {
+                            para = P::with_text(Text {
+                                content: word_txt.as_str(),
+                                bounds: Size::new(max_line_w, f32::INFINITY),
+                                size: Pixels(font_size),
+                                line_height: LineHeight::Relative(1.24),
+                                font: bold_font,
+                                align_x: TextAlignment::Left,
+                                align_y: alignment::Vertical::Top,
+                                shaping,
+                                wrapping: Wrapping::WordOrGlyph,
+                            });
+                        }
+                        let mb = para.min_bounds();
+                        (
+                            Some(para),
+                            Vec::new(),
+                            mb.width.min(max_line_w),
+                            mb.height.max(font_size * 1.24),
+                        )
                     };
+
                     preps.push(WordPrep {
-                        para,
-                        glyphs,
+                        para: para_opt,
+                        sprite_chars,
+                        font_scale,
                         start_ms: rw.start_ms,
                         end_ms: rw.end_ms.max(rw.start_ms + 30),
-                        width: mb.width.min(max_line_w),
-                        height: mb.height.max(font_size * 1.24),
+                        width,
+                        height,
                         leading_space,
                         trailing_space,
                         breakable_after: trailing_space || non_latin,
@@ -375,7 +401,8 @@ impl<P: Paragraph<Font = Font>> State<P> {
                     for w in preps.drain(..cluster_end) {
                         measured_words.push(MeasuredWord {
                             para: w.para,
-                            glyphs: w.glyphs,
+                            sprite_chars: w.sprite_chars,
+                            font_scale: w.font_scale,
                             start_ms: w.start_ms,
                             end_ms: w.end_ms,
                             rel_x,
@@ -583,15 +610,13 @@ where
         );
 
         let state = tree.state.downcast_mut::<State<Renderer::Paragraph>>();
-        if state.glow_alloc.is_none() {
-            state.glow_alloc = renderer.load_image(glow_sprite_handle()).ok();
-        }
         state.ensure_layout(
             self.doc,
             size.width,
             self.romanization,
             self.pos_ms,
             size.height,
+            renderer,
         );
         state.step_physics(self.doc, self.pos_ms, self.resync_gen, size.height);
 
@@ -798,319 +823,413 @@ where
                     0.30
                 };
 
-                let anchor_x = bounds.x + LEFT_INSET;
-                let anchor_y = line_top + line.height * 0.5;
-                let scale = 1.0 + 0.024 * focus;
-                let xform = if focus > 0.002 {
-                    Transformation::translate(anchor_x, anchor_y)
-                        * Transformation::scale(scale)
-                        * Transformation::translate(-anchor_x, -anchor_y)
-                } else {
-                    Transformation::IDENTITY
-                };
-
-                renderer.with_transformation(xform, |renderer| {
-                    if is_plain {
-                        if let Some(p) = &line.plain_para {
-                            renderer.fill_paragraph(
-                                p,
-                                Point::new(bounds.x + LEFT_INSET, line_top),
-                                Color::from_rgba(1.0, 1.0, 1.0, inactive_alpha * edge_fade),
-                                bounds,
-                            );
-                        }
-                    } else if is_active || focus > 0.04 {
-                        let sung_alpha =
-                            (0.97 * focus + inactive_alpha * (1.0 - focus)).clamp(0.18, 1.0);
-                        let unsung_alpha =
-                            (0.38 * focus + inactive_alpha * (1.0 - focus)).clamp(0.16, 0.65);
-
-                        for w in &line.words {
-                            let wx = bounds.x + LEFT_INSET + w.rel_x;
-                            let mut wy = line_top + w.rel_y;
-
-                            if self.pos_ms >= w.start_ms && self.pos_ms < w.end_ms {
-                                let dur = (w.end_ms.saturating_sub(w.start_ms)).max(1) as f32;
-                                let p = ((self.pos_ms - w.start_ms) as f32 / dur).clamp(0.0, 1.0);
-                                let dur_strength = smoothstep(420.0, 1000.0, dur);
-                                let wipe_x = wx + (w.width + 4.0) * p - 1.0;
-                                let lead_scale = (p * 5.0).clamp(0.0, 1.0);
-                                let tail_settle = smoothstep(1.0, 0.84, p);
-
-                                if !w.glyphs.is_empty() {
-                                    // Per-letter traveling wave lift, swell, and smooth Gaussian glow.
-                                    let word_w = w.width.max(1.0);
-                                    for g in &w.glyphs {
-                                        let gx = wx + g.rel_x;
-                                        let gw = g.width.max(1.0);
-                                        let ch_norm =
-                                            ((g.rel_x + gw * 0.5) / word_w).clamp(0.0, 1.0);
-                                        let ch_fill = ((wipe_x - gx) / gw).clamp(0.0, 1.0);
-                                        let ch_base_rise =
-                                            smoothstep(0.0, 1.0, ch_fill) * WORD_RISE_PX;
-                                        let ch_onset = smoothstep(0.0, 0.85, ch_fill);
-                                        let ch_dist = (p - (ch_norm * 0.80 + 0.12)).abs();
-                                        let ch_crest =
-                                            smoothstep(0.38, 0.0, ch_dist) * ch_onset * tail_settle;
-                                        let gy = wy
-                                            - (ch_base_rise + ch_crest * 2.8 * dur_strength)
-                                                * focus;
-
-                                        let ch_scale = 1.0 + 0.085 * ch_crest * dur_strength * focus;
-                                        let ch_xform = if ch_scale > 1.001 {
-                                            let cx = gx + gw * 0.5;
-                                            let cy = gy + w.height * 0.54;
-                                            Transformation::translate(cx, cy)
-                                                * Transformation::scale(ch_scale)
-                                                * Transformation::translate(-cx, -cy)
-                                        } else {
-                                            Transformation::IDENTITY
-                                        };
-
-                                        let ch_glow = (ch_crest
-                                            .max(ch_onset * tail_settle * 0.35))
-                                            * dur_strength
-                                            * focus
-                                            * edge_fade;
-
-                                        renderer.with_transformation(ch_xform, |renderer| {
-                                            if ch_glow > 0.015 {
-                                                let rx = (gw * 0.5 + 28.0).clamp(30.0, 46.0);
-                                                let ry = (w.height * 0.5 + 24.0).clamp(32.0, 44.0);
-                                                draw_gaussian_glow(
-                                                    renderer,
-                                                    gx + gw * 0.5,
-                                                    gy + w.height * 0.52,
-                                                    rx,
-                                                    ry,
-                                                    (0.145 * ch_glow).clamp(0.0, 0.22),
-                                                    bounds,
-                                                );
-                                            }
-
-                                            if wipe_x - 2.0 * lead_scale >= gx + gw + 2.0 {
-                                                renderer.fill_paragraph(
-                                                    &g.para,
-                                                    Point::new(gx, gy),
-                                                    Color::from_rgba(
-                                                        1.0,
-                                                        1.0,
-                                                        1.0,
-                                                        sung_alpha * edge_fade,
-                                                    ),
-                                                    bounds,
-                                                );
-                                            } else if wipe_x + 18.0 * lead_scale <= gx - 1.0 {
-                                                renderer.fill_paragraph(
-                                                    &g.para,
-                                                    Point::new(gx, gy),
-                                                    Color::from_rgba(
-                                                        1.0,
-                                                        1.0,
-                                                        1.0,
-                                                        unsung_alpha * edge_fade,
-                                                    ),
-                                                    bounds,
-                                                );
-                                            } else {
-                                                draw_feather_wipe(
-                                                    renderer,
-                                                    &g.para,
-                                                    gx,
-                                                    gy,
-                                                    (gx - 2.0).floor(),
-                                                    gx + gw + 2.0,
-                                                    w.height,
-                                                    wipe_x,
-                                                    lead_scale,
-                                                    sung_alpha,
-                                                    unsung_alpha,
-                                                    focus,
-                                                    edge_fade,
-                                                    bounds,
-                                                );
-                                            }
-                                        });
-                                    }
-                                } else {
-                                    // Fast / short / non-Latin fallback word animation
-                                    let glow_env =
-                                        smoothstep(0.0, 0.22, p) * smoothstep(1.0, 0.72, p);
-                                    let glow_strength =
-                                        dur_strength * glow_env * focus * edge_fade;
-
-                                    let base_rise = smoothstep(0.0, 1.0, p) * WORD_RISE_PX;
-                                    let held_swell = dur_strength * glow_env * 1.6;
-                                    wy -= (base_rise + held_swell) * focus;
-
-                                    let max_boost = (9.5 / w.width.max(1.0)).min(0.085);
-                                    let word_scale =
-                                        1.0 + max_boost * dur_strength * glow_env * focus;
-                                    let word_xform = if word_scale > 1.001 {
-                                        let cx = wx + w.width * 0.45;
-                                        let cy = wy + w.height * 0.52;
-                                        Transformation::translate(cx, cy)
-                                            * Transformation::scale(word_scale)
-                                            * Transformation::translate(-cx, -cy)
-                                    } else {
-                                        Transformation::IDENTITY
-                                    };
-
-                                    renderer.with_transformation(word_xform, |renderer| {
-                                        if glow_strength > 0.015 {
-                                            let lit_w = (wipe_x - wx).clamp(0.0, w.width);
-                                            let lit_ramp = smoothstep(0.0, 12.0, lit_w);
-                                            let bloom = glow_strength * lit_ramp;
-                                            if bloom > 0.01 {
-                                                let rx = (lit_w * 0.5 + 28.0).clamp(32.0, 96.0);
-                                                let ry =
-                                                    (w.height * 0.5 + 24.0).clamp(32.0, 44.0);
-                                                draw_gaussian_glow(
-                                                    renderer,
-                                                    wx + lit_w * 0.5,
-                                                    wy + w.height * 0.52,
-                                                    rx,
-                                                    ry,
-                                                    (0.18 * bloom).clamp(0.0, 0.24),
-                                                    bounds,
-                                                );
-                                            }
-                                        }
-
-                                        draw_feather_wipe(
-                                            renderer,
-                                            &w.para,
-                                            wx,
-                                            wy,
-                                            (wx - 2.0).floor(),
-                                            wx + w.width + 3.0,
-                                            w.height,
-                                            wipe_x,
-                                            lead_scale,
-                                            sung_alpha,
-                                            unsung_alpha,
-                                            focus,
-                                            edge_fade,
-                                            bounds,
-                                        );
-                                    });
-                                }
-                            } else if self.pos_ms >= w.end_ms {
-                                // Keep already-sung words aligned on the risen active baseline;
-                                // the line eases gently back together as focus returns to 0.
-                                renderer.fill_paragraph(
-                                    &w.para,
-                                    Point::new(wx, wy - WORD_RISE_PX * focus),
-                                    Color::from_rgba(1.0, 1.0, 1.0, sung_alpha * edge_fade),
-                                    bounds,
-                                );
-                            } else {
-                                renderer.fill_paragraph(
-                                    &w.para,
-                                    Point::new(wx, wy),
-                                    Color::from_rgba(1.0, 1.0, 1.0, unsung_alpha * edge_fade),
-                                    bounds,
-                                );
-                            }
-                        }
-                    } else {
-                        let alpha = inactive_alpha * edge_fade;
-                        let c = Color::from_rgba(1.0, 1.0, 1.0, alpha);
-                        for w in &line.words {
-                            renderer.fill_paragraph(
-                                &w.para,
-                                Point::new(bounds.x + LEFT_INSET + w.rel_x, line_top + w.rel_y),
-                                c,
-                                bounds,
-                            );
-                        }
-                    }
-
-                    if let Some(rp) = &line.roman_para {
-                        let rom_alpha = (inactive_alpha * (1.0 - focus)
-                            + 0.78 * focus
-                            + if is_hovered { 0.14 } else { 0.0 })
-                        .clamp(0.14, 0.85)
-                            * edge_fade;
-                        let rom_top = line_top + line.roman_rel_y;
-                        let _ = line.roman_height;
+                if is_plain {
+                    if let Some(p) = &line.plain_para {
                         renderer.fill_paragraph(
-                            rp,
-                            Point::new(bounds.x + LEFT_INSET, rom_top),
-                            Color::from_rgba(1.0, 1.0, 1.0, rom_alpha),
+                            p,
+                            Point::new(bounds.x + LEFT_INSET, line_top),
+                            Color::from_rgba(1.0, 1.0, 1.0, inactive_alpha * edge_fade),
                             bounds,
                         );
                     }
-                });
+                } else if is_active || focus > 0.04 {
+                    let sung_alpha =
+                        (0.97 * focus + inactive_alpha * (1.0 - focus)).clamp(0.18, 1.0);
+                    let unsung_alpha =
+                        (0.38 * focus + inactive_alpha * (1.0 - focus)).clamp(0.16, 0.65);
+
+                    for w in &line.words {
+                        let wx = bounds.x + LEFT_INSET + w.rel_x;
+                        let wy = line_top + w.rel_y;
+
+                        if self.pos_ms >= w.start_ms && self.pos_ms < w.end_ms {
+                            let dur = (w.end_ms.saturating_sub(w.start_ms)).max(1) as f32;
+                            let p = ((self.pos_ms - w.start_ms) as f32 / dur).clamp(0.0, 1.0);
+                            let dur_strength = smoothstep(420.0, 1000.0, dur);
+                            let wipe_x = wx + (w.width + 4.0) * p - 1.0;
+                            let lead_scale = (p * 5.0).clamp(0.0, 1.0);
+                            let tail_settle = smoothstep(1.0, 0.82, p);
+
+                            if !w.sprite_chars.is_empty() {
+                                if let Some(atlas) = state.glyph_atlas.as_ref() {
+                                    let word_w = w.width.max(1.0);
+
+                                    // Pass 1: Real blurred letter-shape glow behind all letters of the word
+                                    for sc in &w.sprite_chars {
+                                        let Some(sprite) = atlas.get(sc.ch) else {
+                                            continue;
+                                        };
+                                        let Some(glow) = &sprite.glow else {
+                                            continue;
+                                        };
+                                        let gx = wx + sc.rel_x;
+                                        let gw = sc.advance.max(1.0);
+                                        let (gy, swell, glow_env) = letter_wave_state(
+                                            p,
+                                            wy,
+                                            sc.rel_x,
+                                            gx,
+                                            gw,
+                                            word_w,
+                                            wipe_x,
+                                            dur_strength,
+                                            tail_settle,
+                                            focus,
+                                        );
+                                        let ch_glow = glow_env * edge_fade;
+                                        if ch_glow <= 0.015 {
+                                            continue;
+                                        }
+
+                                        let rect = scaled_sprite_rect(
+                                            gx,
+                                            gy + atlas.baseline_y * w.font_scale,
+                                            gx + gw * 0.5,
+                                            gy + w.height * 0.54,
+                                            glow.offset_x,
+                                            glow.offset_y,
+                                            glow.width,
+                                            glow.height,
+                                            w.font_scale,
+                                            swell,
+                                        );
+                                        let glow_clip = Rectangle::new(
+                                            Point::new(bounds.x, bounds.y),
+                                            Size::new(
+                                                ((wipe_x + 14.0) - bounds.x)
+                                                    .clamp(0.0, bounds.width),
+                                                bounds.height,
+                                            ),
+                                        );
+                                        if glow_clip.width > 0.5 && glow_clip.height > 0.5 {
+                                            renderer.draw_image(
+                                                AdvImage::new(glow.handle.clone())
+                                                    .filter_method(FilterMethod::Linear)
+                                                    .opacity((0.58 * ch_glow).clamp(0.0, 0.65))
+                                                    .snap(false),
+                                                rect,
+                                                glow_clip,
+                                            );
+                                        }
+                                    }
+
+                                    // Pass 2: 2x-supersampled subpixel crisp glyphs with feathered liquid wipe
+                                    for sc in &w.sprite_chars {
+                                        let Some(sprite) = atlas.get(sc.ch) else {
+                                            continue;
+                                        };
+                                        if sprite.width <= 0.0 || sprite.height <= 0.0 {
+                                            continue;
+                                        }
+                                        let gx = wx + sc.rel_x;
+                                        let gw = sc.advance.max(1.0);
+                                        let (gy, swell, _) = letter_wave_state(
+                                            p,
+                                            wy,
+                                            sc.rel_x,
+                                            gx,
+                                            gw,
+                                            word_w,
+                                            wipe_x,
+                                            dur_strength,
+                                            tail_settle,
+                                            focus,
+                                        );
+                                        let rect = scaled_sprite_rect(
+                                            gx,
+                                            gy + atlas.baseline_y * w.font_scale,
+                                            gx + gw * 0.5,
+                                            gy + w.height * 0.54,
+                                            sprite.offset_x,
+                                            sprite.offset_y,
+                                            sprite.width,
+                                            sprite.height,
+                                            w.font_scale,
+                                            swell,
+                                        );
+
+                                        if wipe_x - 2.0 * lead_scale >= gx + gw + 2.0 {
+                                            renderer.draw_image(
+                                                AdvImage::new(sprite.crisp.clone())
+                                                    .filter_method(FilterMethod::Linear)
+                                                    .opacity(sung_alpha * edge_fade)
+                                                    .snap(false),
+                                                rect,
+                                                bounds,
+                                            );
+                                        } else if wipe_x + 18.0 * lead_scale <= gx - 1.0 {
+                                            renderer.draw_image(
+                                                AdvImage::new(sprite.crisp.clone())
+                                                    .filter_method(FilterMethod::Linear)
+                                                    .opacity(unsung_alpha * edge_fade)
+                                                    .snap(false),
+                                                rect,
+                                                bounds,
+                                            );
+                                        } else {
+                                            draw_sprite_wipe(
+                                                renderer,
+                                                &sprite.crisp,
+                                                rect,
+                                                gx - 4.0,
+                                                gx + gw + 4.0,
+                                                wipe_x,
+                                                lead_scale,
+                                                sung_alpha,
+                                                unsung_alpha,
+                                                focus,
+                                                edge_fade,
+                                                bounds,
+                                            );
+                                        }
+                                    }
+                                }
+                            } else if let Some(para) = &w.para {
+                                let glow_env =
+                                    smoothstep(0.0, 0.22, p) * smoothstep(1.0, 0.72, p);
+                                let base_rise = smoothstep(0.0, 1.0, p) * WORD_RISE_PX;
+                                let held_swell = dur_strength * glow_env * 1.4;
+                                let fb_wy = wy - (base_rise + held_swell) * focus;
+                                draw_feather_wipe(
+                                    renderer,
+                                    para,
+                                    wx,
+                                    fb_wy,
+                                    (wx - 2.0).floor(),
+                                    wx + w.width + 3.0,
+                                    w.height,
+                                    wipe_x,
+                                    lead_scale,
+                                    sung_alpha,
+                                    unsung_alpha,
+                                    focus,
+                                    edge_fade,
+                                    bounds,
+                                );
+                            }
+                        } else if self.pos_ms >= w.end_ms {
+                            let adj_y = wy - WORD_RISE_PX * focus;
+                            let alpha = sung_alpha * edge_fade;
+                            draw_static_word(
+                                renderer,
+                                state.glyph_atlas.as_ref(),
+                                w,
+                                wx,
+                                adj_y,
+                                alpha,
+                                bounds,
+                            );
+                        } else {
+                            let alpha = unsung_alpha * edge_fade;
+                            draw_static_word(
+                                renderer,
+                                state.glyph_atlas.as_ref(),
+                                w,
+                                wx,
+                                wy,
+                                alpha,
+                                bounds,
+                            );
+                        }
+                    }
+                } else {
+                    let alpha = inactive_alpha * edge_fade;
+                    for w in &line.words {
+                        draw_static_word(
+                            renderer,
+                            state.glyph_atlas.as_ref(),
+                            w,
+                            bounds.x + LEFT_INSET + w.rel_x,
+                            line_top + w.rel_y,
+                            alpha,
+                            bounds,
+                        );
+                    }
+                }
+
+                if let Some(rp) = &line.roman_para {
+                    let rom_alpha = (inactive_alpha * (1.0 - focus)
+                        + 0.78 * focus
+                        + if is_hovered { 0.14 } else { 0.0 })
+                    .clamp(0.14, 0.85)
+                        * edge_fade;
+                    let rom_top = line_top + line.roman_rel_y;
+                    let _ = line.roman_height;
+                    renderer.fill_paragraph(
+                        rp,
+                        Point::new(bounds.x + LEFT_INSET, rom_top),
+                        Color::from_rgba(1.0, 1.0, 1.0, rom_alpha),
+                        bounds,
+                    );
+                }
             }
         });
     }
 }
 
-static GLOW_SPRITE: OnceLock<ImageHandle> = OnceLock::new();
+const WIPE_FEATHER_PASSES: [(f32, f32); 7] = [
+    (18.0, 0.09),
+    (13.0, 0.13),
+    (9.0, 0.18),
+    (5.5, 0.25),
+    (2.5, 0.38),
+    (0.0, 0.56),
+    (-2.0, -1.0),
+];
 
-/// Precomputes a 128x128 C-infinity dual-Gaussian radial glow sprite with 2D triangular dither.
-fn glow_sprite_handle() -> &'static ImageHandle {
-    GLOW_SPRITE.get_or_init(|| {
-        const N: usize = 128;
-        let mut rgba = vec![255u8; N * N * 4];
-        let half = (N as f32 - 1.0) * 0.5;
-        for y in 0..N {
-            for x in 0..N {
-                let u = (x as f32 - half) / half;
-                let v = (y as f32 - half) / half;
-                let r2 = u * u + v * v;
-                let r = r2.sqrt();
-                let a_u8 = if r >= 1.0 {
-                    0
-                } else {
-                    let window = smoothstep(1.0, 0.78, r);
-                    let g = (0.55 * (-5.0 * r2).exp() + 0.45 * (-2.1 * r2).exp()) * window;
-                    let a_lin = (g * g).clamp(0.0, 1.0);
-                    if a_lin <= 0.0001 {
-                        0
-                    } else {
-                        let h1 = ((x as u32)
-                            .wrapping_mul(374761393)
-                            .wrapping_add((y as u32).wrapping_mul(668265263))
-                            >> 16)
-                            & 0xFF;
-                        let h2 = ((x as u32)
-                            .wrapping_mul(1274126177)
-                            .wrapping_add((y as u32).wrapping_mul(2246822519))
-                            >> 16)
-                            & 0xFF;
-                        let tri = (h1 as f32 / 255.0 + h2 as f32 / 255.0) * 0.5 - 0.5;
-                        (a_lin * 255.0 + tri).clamp(0.0, 255.0).round() as u8
-                    }
-                };
-                rgba[(y * N + x) * 4 + 3] = a_u8;
-            }
-        }
-        ImageHandle::from_rgba(N as u32, N as u32, rgba)
-    })
+#[allow(clippy::too_many_arguments)]
+fn letter_wave_state(
+    p: f32,
+    wy: f32,
+    rel_x: f32,
+    gx: f32,
+    gw: f32,
+    word_w: f32,
+    wipe_x: f32,
+    dur_strength: f32,
+    tail_settle: f32,
+    focus: f32,
+) -> (f32, f32, f32) {
+    let ch_norm = ((rel_x + gw * 0.5) / word_w).clamp(0.0, 1.0);
+    let ch_fill = ((wipe_x - gx) / gw).clamp(0.0, 1.0);
+    let ch_base_rise = smoothstep(0.0, 1.0, ch_fill) * WORD_RISE_PX;
+    let ch_onset = smoothstep(0.0, 0.85, ch_fill);
+    let ch_dist = (p - (ch_norm * 0.78 + 0.12)).abs();
+    let ch_crest = smoothstep(0.45, 0.0, ch_dist) * ch_onset * tail_settle;
+    let gy = wy - (ch_base_rise + ch_crest * 2.2 * dur_strength) * focus;
+    let swell = 1.0 + 0.065 * ch_crest * dur_strength * focus;
+    let glow_env = (ch_crest.max(ch_onset * tail_settle * 0.38)) * dur_strength * focus;
+    (gy, swell, glow_env)
 }
 
-fn draw_gaussian_glow<Renderer: adv_image::Renderer<Handle = ImageHandle>>(
-    renderer: &mut Renderer,
+#[allow(clippy::too_many_arguments)]
+fn scaled_sprite_rect(
+    origin_x: f32,
+    baseline_y: f32,
     cx: f32,
     cy: f32,
-    rx: f32,
-    ry: f32,
-    opacity: f32,
-    clip_bounds: Rectangle,
-) {
-    if opacity <= 0.004 {
+    off_x: f32,
+    off_y: f32,
+    w: f32,
+    h: f32,
+    base_scale: f32,
+    swell: f32,
+) -> Rectangle {
+    let dx0 = origin_x + off_x * base_scale - cx;
+    let dy0 = baseline_y + off_y * base_scale - cy;
+    Rectangle::new(
+        Point::new(cx + dx0 * swell, cy + dy0 * swell),
+        Size::new(w * base_scale * swell, h * base_scale * swell),
+    )
+}
+
+fn draw_static_word<Renderer>(
+    renderer: &mut Renderer,
+    atlas: Option<&GlyphSpriteAtlas>,
+    w: &MeasuredWord<Renderer::Paragraph>,
+    wx: f32,
+    wy: f32,
+    alpha: f32,
+    bounds: Rectangle,
+) where
+    Renderer: text::Renderer<Font = Font> + adv_image::Renderer<Handle = ImageHandle>,
+{
+    if alpha <= 0.005 {
         return;
     }
+    if !w.sprite_chars.is_empty() {
+        if let Some(atlas) = atlas {
+            for sc in &w.sprite_chars {
+                let Some(sprite) = atlas.get(sc.ch) else {
+                    continue;
+                };
+                if sprite.width <= 0.0 || sprite.height <= 0.0 {
+                    continue;
+                }
+                let gx = wx + sc.rel_x;
+                let rect = Rectangle::new(
+                    Point::new(
+                        gx + sprite.offset_x * w.font_scale,
+                        wy + atlas.baseline_y * w.font_scale + sprite.offset_y * w.font_scale,
+                    ),
+                    Size::new(sprite.width * w.font_scale, sprite.height * w.font_scale),
+                );
+                renderer.draw_image(
+                    AdvImage::new(sprite.crisp.clone())
+                        .filter_method(FilterMethod::Linear)
+                        .opacity(alpha)
+                        .snap(false),
+                    rect,
+                    bounds,
+                );
+            }
+            return;
+        }
+    }
+    if let Some(p) = &w.para {
+        renderer.fill_paragraph(
+            p,
+            Point::new(wx, wy),
+            Color::from_rgba(1.0, 1.0, 1.0, alpha),
+            bounds,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sprite_wipe<Renderer: adv_image::Renderer<Handle = ImageHandle>>(
+    renderer: &mut Renderer,
+    handle: &ImageHandle,
+    rect: Rectangle,
+    clip_left: f32,
+    clip_max_right: f32,
+    wipe_x: f32,
+    lead_scale: f32,
+    sung_alpha: f32,
+    unsung_alpha: f32,
+    focus: f32,
+    edge_fade: f32,
+    bounds: Rectangle,
+) {
     renderer.draw_image(
-        AdvImage::new(glow_sprite_handle().clone())
+        AdvImage::new(handle.clone())
             .filter_method(FilterMethod::Linear)
-            .opacity(opacity)
+            .opacity(unsung_alpha * edge_fade)
             .snap(false),
-        Rectangle::new(Point::new(cx - rx, cy - ry), Size::new(rx * 2.0, ry * 2.0)),
-        clip_bounds,
+        rect,
+        bounds,
     );
+
+    let clip_top = rect.y - 2.0;
+    let clip_h = rect.height + 4.0;
+    for (offset, base_a) in WIPE_FEATHER_PASSES {
+        let pass_alpha = if base_a < 0.0 {
+            sung_alpha * edge_fade
+        } else {
+            base_a * focus * edge_fade
+        };
+        if pass_alpha <= 0.01 {
+            continue;
+        }
+        let clip_right = (wipe_x + offset * lead_scale).min(clip_max_right);
+        let raw_w = clip_right - clip_left;
+        if raw_w <= 0.5 {
+            continue;
+        }
+        let strip = Rectangle::new(Point::new(clip_left, clip_top), Size::new(raw_w, clip_h));
+        if let Some(clipped) = strip.intersection(&bounds) {
+            if clipped.width > 0.5 && clipped.height > 0.5 {
+                renderer.draw_image(
+                    AdvImage::new(handle.clone())
+                        .filter_method(FilterMethod::Linear)
+                        .opacity(pass_alpha)
+                        .snap(false),
+                    rect,
+                    clipped,
+                );
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1139,19 +1258,9 @@ fn draw_feather_wipe<Renderer: text::Renderer<Font = Font>>(
 
     let clip_top = py - 4.0;
     let clip_h = height + 8.0;
-    let feather_passes = [
-        (18.0_f32, 0.09_f32),
-        (13.0_f32, 0.13_f32),
-        (9.0_f32, 0.18_f32),
-        (5.5_f32, 0.25_f32),
-        (2.5_f32, 0.38_f32),
-        (0.0_f32, 0.56_f32),
-        (-2.0_f32, sung_alpha),
-    ];
-
-    for (offset, base_a) in feather_passes {
-        let pass_alpha = if offset < 0.0 {
-            base_a * edge_fade
+    for (offset, base_a) in WIPE_FEATHER_PASSES {
+        let pass_alpha = if base_a < 0.0 {
+            sung_alpha * edge_fade
         } else {
             base_a * focus * edge_fade
         };
@@ -1175,53 +1284,6 @@ fn draw_feather_wipe<Renderer: text::Renderer<Font = Font>>(
             }
         }
     }
-}
-
-fn is_splittable_latin(s: &str) -> bool {
-    s.chars()
-        .all(|c| c.is_ascii_graphic() || ('\u{00C0}'..='\u{024F}').contains(&c))
-}
-
-fn measure_word_glyphs<P: Paragraph<Font = Font>>(
-    word_txt: &str,
-    font: Font,
-    font_size: f32,
-    max_line_w: f32,
-) -> Vec<MeasuredGlyph<P>> {
-    let mut out = Vec::with_capacity(word_txt.chars().count());
-    for (start_idx, ch) in word_txt.char_indices() {
-        let end_idx = start_idx + ch.len_utf8();
-        let para = P::with_text(Text {
-            content: &word_txt[start_idx..end_idx],
-            bounds: Size::new(max_line_w, f32::INFINITY),
-            size: Pixels(font_size),
-            line_height: LineHeight::Relative(1.24),
-            font,
-            align_x: TextAlignment::Left,
-            align_y: alignment::Vertical::Top,
-            shaping: text::Shaping::Basic,
-            wrapping: Wrapping::None,
-        });
-        let char_w = para.min_width();
-        let prefix_para = P::with_text(Text {
-            content: &word_txt[..end_idx],
-            bounds: Size::new(max_line_w, f32::INFINITY),
-            size: Pixels(font_size),
-            line_height: LineHeight::Relative(1.24),
-            font,
-            align_x: TextAlignment::Left,
-            align_y: alignment::Vertical::Top,
-            shaping: text::Shaping::Basic,
-            wrapping: Wrapping::None,
-        });
-        let rel_x = (prefix_para.min_width() - char_w).max(0.0);
-        out.push(MeasuredGlyph {
-            para,
-            rel_x,
-            width: char_w,
-        });
-    }
-    out
 }
 
 fn draw_interlude_dots<Renderer: renderer::Renderer>(

@@ -95,6 +95,27 @@ impl PlaybackClock {
         self.last_sync = Instant::now();
     }
 
+    /// Smoothly reconciles continuous `mpv` `time-pos` updates without backward jitter.
+    pub fn sync_from_audio(&mut self, pos_secs: f64) {
+        let clamped = pos_secs.max(0.0);
+        if !self.is_playing || self.is_buffering {
+            self.update_position(clamped);
+            return;
+        }
+        let predicted = self.current_secs();
+        let drift = clamped - predicted;
+        if drift.abs() > 0.25 {
+            self.update_position(clamped);
+        } else if drift >= 0.0 {
+            self.last_reported_secs = predicted + drift * 0.14;
+            self.last_sync = Instant::now();
+        } else if drift < -0.06 {
+            // Gently hold predicted clock if ahead; never step backwards during steady playback.
+            self.last_reported_secs = predicted;
+            self.last_sync = Instant::now();
+        }
+    }
+
     pub fn set_playing(&mut self, playing: bool) {
         if self.is_playing && !playing {
             self.last_reported_secs = self.current_secs();

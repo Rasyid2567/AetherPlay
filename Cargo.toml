@@ -29,6 +29,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 quick-xml = "0.42"
 kakasi = "0.1"
 pinyin = "0.11"
+ab_glyph = "0.2"
 mpris-server = "0.11"
 iced = { version = "0.14", default-features = false, features = ["wgpu", "crisp", "wayland", "x11", "tokio", "image-without-codecs", "svg", "advanced", "basic-shaping"] }
 libc = "0.2"

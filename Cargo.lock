@@ -54,6 +54,7 @@ dependencies = [
 name = "aether-desktop"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "aether-audio",
  "aether-core",
  "aether-lyrics",
