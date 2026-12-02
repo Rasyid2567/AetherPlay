@@ -1,8 +1,9 @@
-use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use aether_lyrics::{LyricLine, LyricWord, LyricsDocument, SyncLevel};
+use iced::advanced::image::{self as adv_image, FilterMethod, Image as AdvImage};
 use iced::advanced::layout;
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::text::{
@@ -11,6 +12,7 @@ use iced::advanced::text::{
 use iced::advanced::widget::{tree, Tree, Widget};
 use iced::advanced::{Clipboard, Layout, Shell};
 use iced::mouse;
+use iced::widget::image::Handle as ImageHandle;
 use iced::{
     alignment, Background, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle,
     Shadow, Size, Theme, Transformation, Vector,
@@ -53,8 +55,16 @@ pub struct AppleLyricsWidget<'a> {
 }
 
 #[derive(Clone)]
+struct MeasuredGlyph<P> {
+    para: P,
+    rel_x: f32,
+    width: f32,
+}
+
+#[derive(Clone)]
 struct MeasuredWord<P> {
     para: P,
+    glyphs: Vec<MeasuredGlyph<P>>,
     start_ms: u64,
     end_ms: u64,
     rel_x: f32,
@@ -103,6 +113,7 @@ struct State<P> {
     last_frame: Instant,
     hovered_line: Option<usize>,
     last_viewport_h: f32,
+    glow_alloc: Option<adv_image::Allocation>,
 }
 
 impl<P> Default for State<P> {
@@ -121,6 +132,7 @@ impl<P> Default for State<P> {
             last_frame: Instant::now(),
             hovered_line: None,
             last_viewport_h: 520.0,
+            glow_alloc: None,
         }
     }
 }
@@ -237,6 +249,7 @@ impl<P: Paragraph<Font = Font>> State<P> {
 
                 struct WordPrep<P> {
                     para: P,
+                    glyphs: Vec<MeasuredGlyph<P>>,
                     start_ms: u64,
                     end_ms: u64,
                     width: f32,
@@ -274,7 +287,8 @@ impl<P: Paragraph<Font = Font>> State<P> {
                         shaping,
                         wrapping: Wrapping::None,
                     });
-                    if para.min_width() > max_line_w {
+                    let fits_single_line = para.min_width() <= max_line_w;
+                    if !fits_single_line {
                         para = P::with_text(Text {
                             content: word_txt.as_str(),
                             bounds: Size::new(max_line_w, f32::INFINITY),
@@ -289,8 +303,20 @@ impl<P: Paragraph<Font = Font>> State<P> {
                     }
                     let mb = para.min_bounds();
                     let non_latin = theme::has_non_latin_script(trimmed);
+                    let word_dur = rw.end_ms.saturating_sub(rw.start_ms);
+                    let glyphs = if !line.is_background
+                        && word_dur >= 360
+                        && word_txt.chars().count() >= 2
+                        && fits_single_line
+                        && is_splittable_latin(&word_txt)
+                    {
+                        measure_word_glyphs::<P>(&word_txt, bold_font, font_size, max_line_w)
+                    } else {
+                        Vec::new()
+                    };
                     preps.push(WordPrep {
                         para,
+                        glyphs,
                         start_ms: rw.start_ms,
                         end_ms: rw.end_ms.max(rw.start_ms + 30),
                         width: mb.width.min(max_line_w),
@@ -349,6 +375,7 @@ impl<P: Paragraph<Font = Font>> State<P> {
                     for w in preps.drain(..cluster_end) {
                         measured_words.push(MeasuredWord {
                             para: w.para,
+                            glyphs: w.glyphs,
                             start_ms: w.start_ms,
                             end_ms: w.end_ms,
                             rel_x,
@@ -520,7 +547,8 @@ impl<P: Paragraph<Font = Font>> State<P> {
 
 impl<'a, Renderer> Widget<Message, Theme, Renderer> for AppleLyricsWidget<'a>
 where
-    Renderer: text::Renderer<Font = Font> + renderer::Renderer,
+    Renderer:
+        text::Renderer<Font = Font> + renderer::Renderer + adv_image::Renderer<Handle = ImageHandle>,
 {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State<Renderer::Paragraph>>()
@@ -537,7 +565,7 @@ where
     fn layout(
         &mut self,
         tree: &mut Tree,
-        _renderer: &Renderer,
+        renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
         let max_size = limits.max();
@@ -555,6 +583,9 @@ where
         );
 
         let state = tree.state.downcast_mut::<State<Renderer::Paragraph>>();
+        if state.glow_alloc.is_none() {
+            state.glow_alloc = renderer.load_image(glow_sprite_handle()).ok();
+        }
         state.ensure_layout(
             self.doc,
             size.width,
@@ -801,157 +832,169 @@ where
                             if self.pos_ms >= w.start_ms && self.pos_ms < w.end_ms {
                                 let dur = (w.end_ms.saturating_sub(w.start_ms)).max(1) as f32;
                                 let p = ((self.pos_ms - w.start_ms) as f32 / dur).clamp(0.0, 1.0);
-
-                                let dur_strength = smoothstep(500.0, 1150.0, dur);
-                                let glow_env =
-                                    smoothstep(0.0, 0.22, p) * smoothstep(1.0, 0.72, p);
-                                let glow_strength = dur_strength * glow_env * focus * edge_fade;
-
-                                // Cohesive monotonic rise (sustained words get a smooth C1 swell)
-                                let base_rise = smoothstep(0.0, 1.0, p) * WORD_RISE_PX;
-                                let held_swell = dur_strength * glow_env * 1.6;
-                                wy -= (base_rise + held_swell) * focus;
-
+                                let dur_strength = smoothstep(420.0, 1000.0, dur);
                                 let wipe_x = wx + (w.width + 4.0) * p - 1.0;
+                                let lead_scale = (p * 5.0).clamp(0.0, 1.0);
+                                let tail_settle = smoothstep(1.0, 0.84, p);
 
-                                let max_boost = (9.5 / w.width.max(1.0)).min(0.085);
-                                let word_scale =
-                                    1.0 + max_boost * dur_strength * glow_env * focus;
-                                let word_xform = if word_scale > 1.001 {
-                                    let cx = wx + w.width * 0.45;
-                                    let cy = wy + w.height * 0.52;
-                                    Transformation::translate(cx, cy)
-                                        * Transformation::scale(word_scale)
-                                        * Transformation::translate(-cx, -cy)
-                                } else {
-                                    Transformation::IDENTITY
-                                };
+                                if !w.glyphs.is_empty() {
+                                    // Per-letter traveling wave lift, swell, and smooth Gaussian glow.
+                                    let word_w = w.width.max(1.0);
+                                    for g in &w.glyphs {
+                                        let gx = wx + g.rel_x;
+                                        let gw = g.width.max(1.0);
+                                        let ch_norm =
+                                            ((g.rel_x + gw * 0.5) / word_w).clamp(0.0, 1.0);
+                                        let ch_fill = ((wipe_x - gx) / gw).clamp(0.0, 1.0);
+                                        let ch_base_rise =
+                                            smoothstep(0.0, 1.0, ch_fill) * WORD_RISE_PX;
+                                        let ch_onset = smoothstep(0.0, 0.85, ch_fill);
+                                        let ch_dist = (p - (ch_norm * 0.80 + 0.12)).abs();
+                                        let ch_crest =
+                                            smoothstep(0.38, 0.0, ch_dist) * ch_onset * tail_settle;
+                                        let gy = wy
+                                            - (ch_base_rise + ch_crest * 2.8 * dur_strength)
+                                                * focus;
 
-                                renderer.with_transformation(word_xform, |renderer| {
-                                    if glow_strength > 0.015 {
-                                        // Layers A & B: Zero-seam two-tier analytical GPU bloom
-                                        let lit_w = (wipe_x - wx).clamp(0.0, w.width);
-                                        let lit_ramp = smoothstep(0.0, 14.0, lit_w);
-                                        let bloom = glow_strength * lit_ramp;
-                                        if bloom > 0.01 {
-                                            let inset = (lit_w * 0.16).min(7.0);
-                                            let spine_x = wx + inset;
-                                            let spine_w = (lit_w - inset * 2.0).max(2.0);
-                                            let spine_cy = wy + w.height * 0.50;
-                                            let s_outer = (0.10 * bloom).clamp(0.0, 0.16);
-                                            let s_inner = (0.20 * bloom).clamp(0.0, 0.28);
-                                            draw_bloom_spine(
-                                                renderer, spine_x, spine_cy, spine_w, 2.0, s_outer,
-                                                36.0,
-                                            );
-                                            draw_bloom_spine(
-                                                renderer, spine_x, spine_cy, spine_w, 3.0, s_inner,
-                                                18.0,
-                                            );
-                                        }
-
-                                        // Layer C: Interleaved 16-sample tight glyph-hugging softness
-                                        let glow_left = (wx - 6.0).floor();
-                                        let glow_right =
-                                            (wipe_x + 5.0).min(wx + w.width + 6.0);
-                                        if glow_right - glow_left > 0.5 {
-                                            let glow_strip = Rectangle::new(
-                                                Point::new(glow_left, wy - 6.0),
-                                                Size::new(glow_right - glow_left, w.height + 12.0),
-                                            );
-                                            if let Some(glow_clip) = glow_strip.intersection(&bounds)
-                                            {
-                                                if glow_clip.width > 0.5 && glow_clip.height > 0.5
-                                                {
-                                                    let ring1_a = 0.028 * glow_strength;
-                                                    for step in 0..8 {
-                                                        let a = (step as f32) * (PI * 0.25);
-                                                        renderer.fill_paragraph(
-                                                            &w.para,
-                                                            Point::new(
-                                                                wx + a.cos() * 1.6,
-                                                                wy + a.sin() * 1.6,
-                                                            ),
-                                                            Color::from_rgba(
-                                                                1.0, 1.0, 1.0, ring1_a,
-                                                            ),
-                                                            glow_clip,
-                                                        );
-                                                    }
-                                                    let ring2_a = 0.014 * glow_strength;
-                                                    for step in 0..8 {
-                                                        let a = ((step as f32) + 0.5) * (PI * 0.25);
-                                                        renderer.fill_paragraph(
-                                                            &w.para,
-                                                            Point::new(
-                                                                wx + a.cos() * 3.2,
-                                                                wy + a.sin() * 3.2,
-                                                            ),
-                                                            Color::from_rgba(
-                                                                1.0, 1.0, 1.0, ring2_a,
-                                                            ),
-                                                            glow_clip,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Pass 0: Unlit base of the word
-                                    renderer.fill_paragraph(
-                                        &w.para,
-                                        Point::new(wx, wy),
-                                        Color::from_rgba(1.0, 1.0, 1.0, unsung_alpha * edge_fade),
-                                        bounds,
-                                    );
-
-                                    // Passes 1-7: Silky feathered horizontal liquid wipe
-                                    let clip_top = wy - 4.0;
-                                    let clip_h = w.height + 8.0;
-                                    let lead_scale = (p * 5.0).clamp(0.0, 1.0);
-                                    let feather_passes = [
-                                        (18.0_f32, 0.09_f32),
-                                        (13.0_f32, 0.13_f32),
-                                        (9.0_f32, 0.18_f32),
-                                        (5.5_f32, 0.25_f32),
-                                        (2.5_f32, 0.38_f32),
-                                        (0.0_f32, 0.56_f32),
-                                        (-2.0_f32, sung_alpha),
-                                    ];
-
-                                    for (offset, base_a) in feather_passes {
-                                        let pass_alpha = if offset < 0.0 {
-                                            base_a * edge_fade
+                                        let ch_scale = 1.0 + 0.085 * ch_crest * dur_strength * focus;
+                                        let ch_xform = if ch_scale > 1.001 {
+                                            let cx = gx + gw * 0.5;
+                                            let cy = gy + w.height * 0.54;
+                                            Transformation::translate(cx, cy)
+                                                * Transformation::scale(ch_scale)
+                                                * Transformation::translate(-cx, -cy)
                                         } else {
-                                            base_a * focus * edge_fade
+                                            Transformation::IDENTITY
                                         };
-                                        if pass_alpha <= 0.01 {
-                                            continue;
-                                        }
-                                        let clip_left = (wx - 2.0).floor();
-                                        let clip_right =
-                                            (wipe_x + offset * lead_scale).min(wx + w.width + 3.0);
-                                        let raw_w = clip_right - clip_left;
-                                        if raw_w <= 0.5 {
-                                            continue;
-                                        }
-                                        let strip = Rectangle::new(
-                                            Point::new(clip_left, clip_top),
-                                            Size::new(raw_w, clip_h),
-                                        );
-                                        if let Some(clipped) = strip.intersection(&bounds) {
-                                            if clipped.width > 0.5 && clipped.height > 0.5 {
+
+                                        let ch_glow = (ch_crest
+                                            .max(ch_onset * tail_settle * 0.35))
+                                            * dur_strength
+                                            * focus
+                                            * edge_fade;
+
+                                        renderer.with_transformation(ch_xform, |renderer| {
+                                            if ch_glow > 0.015 {
+                                                let rx = (gw * 0.5 + 28.0).clamp(30.0, 46.0);
+                                                let ry = (w.height * 0.5 + 24.0).clamp(32.0, 44.0);
+                                                draw_gaussian_glow(
+                                                    renderer,
+                                                    gx + gw * 0.5,
+                                                    gy + w.height * 0.52,
+                                                    rx,
+                                                    ry,
+                                                    (0.145 * ch_glow).clamp(0.0, 0.22),
+                                                    bounds,
+                                                );
+                                            }
+
+                                            if wipe_x - 2.0 * lead_scale >= gx + gw + 2.0 {
                                                 renderer.fill_paragraph(
-                                                    &w.para,
-                                                    Point::new(wx, wy),
-                                                    Color::from_rgba(1.0, 1.0, 1.0, pass_alpha),
-                                                    clipped,
+                                                    &g.para,
+                                                    Point::new(gx, gy),
+                                                    Color::from_rgba(
+                                                        1.0,
+                                                        1.0,
+                                                        1.0,
+                                                        sung_alpha * edge_fade,
+                                                    ),
+                                                    bounds,
+                                                );
+                                            } else if wipe_x + 18.0 * lead_scale <= gx - 1.0 {
+                                                renderer.fill_paragraph(
+                                                    &g.para,
+                                                    Point::new(gx, gy),
+                                                    Color::from_rgba(
+                                                        1.0,
+                                                        1.0,
+                                                        1.0,
+                                                        unsung_alpha * edge_fade,
+                                                    ),
+                                                    bounds,
+                                                );
+                                            } else {
+                                                draw_feather_wipe(
+                                                    renderer,
+                                                    &g.para,
+                                                    gx,
+                                                    gy,
+                                                    (gx - 2.0).floor(),
+                                                    gx + gw + 2.0,
+                                                    w.height,
+                                                    wipe_x,
+                                                    lead_scale,
+                                                    sung_alpha,
+                                                    unsung_alpha,
+                                                    focus,
+                                                    edge_fade,
+                                                    bounds,
+                                                );
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    // Fast / short / non-Latin fallback word animation
+                                    let glow_env =
+                                        smoothstep(0.0, 0.22, p) * smoothstep(1.0, 0.72, p);
+                                    let glow_strength =
+                                        dur_strength * glow_env * focus * edge_fade;
+
+                                    let base_rise = smoothstep(0.0, 1.0, p) * WORD_RISE_PX;
+                                    let held_swell = dur_strength * glow_env * 1.6;
+                                    wy -= (base_rise + held_swell) * focus;
+
+                                    let max_boost = (9.5 / w.width.max(1.0)).min(0.085);
+                                    let word_scale =
+                                        1.0 + max_boost * dur_strength * glow_env * focus;
+                                    let word_xform = if word_scale > 1.001 {
+                                        let cx = wx + w.width * 0.45;
+                                        let cy = wy + w.height * 0.52;
+                                        Transformation::translate(cx, cy)
+                                            * Transformation::scale(word_scale)
+                                            * Transformation::translate(-cx, -cy)
+                                    } else {
+                                        Transformation::IDENTITY
+                                    };
+
+                                    renderer.with_transformation(word_xform, |renderer| {
+                                        if glow_strength > 0.015 {
+                                            let lit_w = (wipe_x - wx).clamp(0.0, w.width);
+                                            let lit_ramp = smoothstep(0.0, 12.0, lit_w);
+                                            let bloom = glow_strength * lit_ramp;
+                                            if bloom > 0.01 {
+                                                let rx = (lit_w * 0.5 + 28.0).clamp(32.0, 96.0);
+                                                let ry =
+                                                    (w.height * 0.5 + 24.0).clamp(32.0, 44.0);
+                                                draw_gaussian_glow(
+                                                    renderer,
+                                                    wx + lit_w * 0.5,
+                                                    wy + w.height * 0.52,
+                                                    rx,
+                                                    ry,
+                                                    (0.18 * bloom).clamp(0.0, 0.24),
+                                                    bounds,
                                                 );
                                             }
                                         }
-                                    }
-                                });
+
+                                        draw_feather_wipe(
+                                            renderer,
+                                            &w.para,
+                                            wx,
+                                            wy,
+                                            (wx - 2.0).floor(),
+                                            wx + w.width + 3.0,
+                                            w.height,
+                                            wipe_x,
+                                            lead_scale,
+                                            sung_alpha,
+                                            unsung_alpha,
+                                            focus,
+                                            edge_fade,
+                                            bounds,
+                                        );
+                                    });
+                                }
                             } else if self.pos_ms >= w.end_ms {
                                 // Keep already-sung words aligned on the risen active baseline;
                                 // the line eases gently back together as focus returns to 0.
@@ -1004,34 +1047,181 @@ where
     }
 }
 
-fn draw_bloom_spine<Renderer: renderer::Renderer>(
+static GLOW_SPRITE: OnceLock<ImageHandle> = OnceLock::new();
+
+/// Precomputes a 128x128 C-infinity dual-Gaussian radial glow sprite with 2D triangular dither.
+fn glow_sprite_handle() -> &'static ImageHandle {
+    GLOW_SPRITE.get_or_init(|| {
+        const N: usize = 128;
+        let mut rgba = vec![255u8; N * N * 4];
+        let half = (N as f32 - 1.0) * 0.5;
+        for y in 0..N {
+            for x in 0..N {
+                let u = (x as f32 - half) / half;
+                let v = (y as f32 - half) / half;
+                let r2 = u * u + v * v;
+                let r = r2.sqrt();
+                let a_u8 = if r >= 1.0 {
+                    0
+                } else {
+                    let window = smoothstep(1.0, 0.78, r);
+                    let g = (0.55 * (-5.0 * r2).exp() + 0.45 * (-2.1 * r2).exp()) * window;
+                    let a_lin = (g * g).clamp(0.0, 1.0);
+                    if a_lin <= 0.0001 {
+                        0
+                    } else {
+                        let h1 = ((x as u32)
+                            .wrapping_mul(374761393)
+                            .wrapping_add((y as u32).wrapping_mul(668265263))
+                            >> 16)
+                            & 0xFF;
+                        let h2 = ((x as u32)
+                            .wrapping_mul(1274126177)
+                            .wrapping_add((y as u32).wrapping_mul(2246822519))
+                            >> 16)
+                            & 0xFF;
+                        let tri = (h1 as f32 / 255.0 + h2 as f32 / 255.0) * 0.5 - 0.5;
+                        (a_lin * 255.0 + tri).clamp(0.0, 255.0).round() as u8
+                    }
+                };
+                rgba[(y * N + x) * 4 + 3] = a_u8;
+            }
+        }
+        ImageHandle::from_rgba(N as u32, N as u32, rgba)
+    })
+}
+
+fn draw_gaussian_glow<Renderer: adv_image::Renderer<Handle = ImageHandle>>(
     renderer: &mut Renderer,
-    x: f32,
+    cx: f32,
     cy: f32,
-    w: f32,
-    h: f32,
-    strength: f32,
-    blur_radius: f32,
+    rx: f32,
+    ry: f32,
+    opacity: f32,
+    clip_bounds: Rectangle,
 ) {
-    if strength <= 0.005 {
+    if opacity <= 0.004 {
         return;
     }
-    renderer.fill_quad(
-        Quad {
-            bounds: Rectangle::new(Point::new(x, cy - h * 0.5), Size::new(w, h)),
-            border: Border {
-                radius: 999.0.into(),
-                ..Default::default()
-            },
-            shadow: Shadow {
-                color: Color::from_rgba(1.0, 1.0, 1.0, strength),
-                offset: Vector::ZERO,
-                blur_radius,
-            },
-            snap: false,
-        },
-        Background::Color(Color::from_rgba(1.0, 1.0, 1.0, strength * 0.52)),
+    renderer.draw_image(
+        AdvImage::new(glow_sprite_handle().clone())
+            .filter_method(FilterMethod::Linear)
+            .opacity(opacity)
+            .snap(false),
+        Rectangle::new(Point::new(cx - rx, cy - ry), Size::new(rx * 2.0, ry * 2.0)),
+        clip_bounds,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_feather_wipe<Renderer: text::Renderer<Font = Font>>(
+    renderer: &mut Renderer,
+    para: &Renderer::Paragraph,
+    px: f32,
+    py: f32,
+    clip_left: f32,
+    clip_max_right: f32,
+    height: f32,
+    wipe_x: f32,
+    lead_scale: f32,
+    sung_alpha: f32,
+    unsung_alpha: f32,
+    focus: f32,
+    edge_fade: f32,
+    bounds: Rectangle,
+) {
+    renderer.fill_paragraph(
+        para,
+        Point::new(px, py),
+        Color::from_rgba(1.0, 1.0, 1.0, unsung_alpha * edge_fade),
+        bounds,
+    );
+
+    let clip_top = py - 4.0;
+    let clip_h = height + 8.0;
+    let feather_passes = [
+        (18.0_f32, 0.09_f32),
+        (13.0_f32, 0.13_f32),
+        (9.0_f32, 0.18_f32),
+        (5.5_f32, 0.25_f32),
+        (2.5_f32, 0.38_f32),
+        (0.0_f32, 0.56_f32),
+        (-2.0_f32, sung_alpha),
+    ];
+
+    for (offset, base_a) in feather_passes {
+        let pass_alpha = if offset < 0.0 {
+            base_a * edge_fade
+        } else {
+            base_a * focus * edge_fade
+        };
+        if pass_alpha <= 0.01 {
+            continue;
+        }
+        let clip_right = (wipe_x + offset * lead_scale).min(clip_max_right);
+        let raw_w = clip_right - clip_left;
+        if raw_w <= 0.5 {
+            continue;
+        }
+        let strip = Rectangle::new(Point::new(clip_left, clip_top), Size::new(raw_w, clip_h));
+        if let Some(clipped) = strip.intersection(&bounds) {
+            if clipped.width > 0.5 && clipped.height > 0.5 {
+                renderer.fill_paragraph(
+                    para,
+                    Point::new(px, py),
+                    Color::from_rgba(1.0, 1.0, 1.0, pass_alpha),
+                    clipped,
+                );
+            }
+        }
+    }
+}
+
+fn is_splittable_latin(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_ascii_graphic() || ('\u{00C0}'..='\u{024F}').contains(&c))
+}
+
+fn measure_word_glyphs<P: Paragraph<Font = Font>>(
+    word_txt: &str,
+    font: Font,
+    font_size: f32,
+    max_line_w: f32,
+) -> Vec<MeasuredGlyph<P>> {
+    let mut out = Vec::with_capacity(word_txt.chars().count());
+    for (start_idx, ch) in word_txt.char_indices() {
+        let end_idx = start_idx + ch.len_utf8();
+        let para = P::with_text(Text {
+            content: &word_txt[start_idx..end_idx],
+            bounds: Size::new(max_line_w, f32::INFINITY),
+            size: Pixels(font_size),
+            line_height: LineHeight::Relative(1.24),
+            font,
+            align_x: TextAlignment::Left,
+            align_y: alignment::Vertical::Top,
+            shaping: text::Shaping::Basic,
+            wrapping: Wrapping::None,
+        });
+        let char_w = para.min_width();
+        let prefix_para = P::with_text(Text {
+            content: &word_txt[..end_idx],
+            bounds: Size::new(max_line_w, f32::INFINITY),
+            size: Pixels(font_size),
+            line_height: LineHeight::Relative(1.24),
+            font,
+            align_x: TextAlignment::Left,
+            align_y: alignment::Vertical::Top,
+            shaping: text::Shaping::Basic,
+            wrapping: Wrapping::None,
+        });
+        let rel_x = (prefix_para.min_width() - char_w).max(0.0);
+        out.push(MeasuredGlyph {
+            para,
+            rel_x,
+            width: char_w,
+        });
+    }
+    out
 }
 
 fn draw_interlude_dots<Renderer: renderer::Renderer>(
