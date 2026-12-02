@@ -214,11 +214,43 @@ impl YtmClient {
         self.auth.read().map(|g| g.is_valid()).unwrap_or(false)
     }
 
+    pub fn is_oauth(&self) -> bool {
+        self.auth
+            .read()
+            .map(|g| g.oauth.is_some())
+            .unwrap_or(false)
+    }
+
     pub fn current_oauth_token(&self) -> Option<String> {
         self.auth
             .read()
             .ok()
             .and_then(|g| g.oauth.as_ref().map(|o| o.access_token.clone()))
+    }
+
+    /// Returns a fresh OAuth 2.0 access token, auto-refreshing and persisting to `auth.json` if needed.
+    pub(crate) async fn ensure_fresh_oauth_token_string(&self) -> Option<String> {
+        let oauth = self.auth.read().ok().and_then(|g| g.oauth.clone())?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if now + 60 >= oauth.expires_at && oauth.refresh_token.is_some() {
+            if let Ok(fresh) = refresh_google_oauth_token(&self.http, &oauth).await {
+                if let Ok(mut guard) = self.auth.write() {
+                    guard.oauth = Some(fresh.clone());
+                }
+                if let Some(paths) = self.auth_paths.read().ok().and_then(|p| p.clone()) {
+                    let mut store = AuthStore::load(&paths);
+                    if let Some(ref mut ytm_acct) = store.ytm {
+                        ytm_acct.oauth = Some(fresh.clone());
+                        let _ = store.save(&paths);
+                    }
+                }
+                return Some(fresh.access_token);
+            }
+        }
+        Some(oauth.access_token)
     }
 
     fn cached_visitor_data(&self) -> Option<String> {
@@ -309,6 +341,24 @@ impl YtmClient {
     ) -> Result<Value> {
         self.post_innertube_with_auth(endpoint, profile, body, profile.name == "WEB_REMIX")
             .await
+    }
+
+    /// Posts a `WEB_REMIX` InnerTube call, safely falling back to unauthenticated `WEB_REMIX`
+    /// if a Google OAuth2 Desktop client token triggers an InnerTube rejection on public browse/search endpoints.
+    pub(crate) async fn post_web_remix_or_public(
+        &self,
+        endpoint: &str,
+        body: Value,
+    ) -> Result<Value> {
+        let primary = self
+            .post_innertube(endpoint, &PROFILE_WEB_REMIX, body.clone())
+            .await;
+        if primary.is_err() && self.is_oauth() {
+            return self
+                .post_innertube_with_auth(endpoint, &PROFILE_WEB_REMIX, body, false)
+                .await;
+        }
+        primary
     }
 
     pub(crate) async fn post_innertube_with_auth(

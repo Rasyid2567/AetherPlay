@@ -9,18 +9,19 @@ use std::time::{Duration, Instant};
 use aether_audio::{AudioCacheManager, AudioCommand, AudioEngine, AudioEvent, PlaybackClock};
 use aether_core::{
     AccentPalette, AppPaths, AuthStore, CollectionDetail, Database, HomeSection, LibraryTab,
-    LocalPlaylist, LocalPlaylistDetail, RepeatMode, SearchFilter, SearchResults, Settings,
-    ShelfItem, SponsorSegment, SpotifyPlaylistSummary, Track, YtmAccountAuth, YtmLibrarySnapshot,
+    LocalPlaylist, LocalPlaylistDetail, OAuthClientConfig, RepeatMode, SearchFilter, SearchResults,
+    Settings, ShelfItem, SponsorSegment, SpotifyPlaylistSummary, Track, YtmAccountAuth,
+    YtmLibrarySnapshot,
 };
 use aether_lyrics::{LyricsDocument, LyricsService};
 use aether_ytm::{
     ensure_fresh_spotify_token, fetch_sponsor_segments, fetch_spotify_liked_payload,
     fetch_spotify_oauth_payload, fetch_spotify_public, fetch_spotify_user_playlists,
-    is_ytdlp_available, open_url_in_browser, parse_google_client_json, parse_spotify_url,
-    parse_ytm_cookie_input, poll_google_device_token, request_google_device_code,
-    run_spotify_import_job, start_google_desktop_pkce_login, start_spotify_pkce_login,
-    AuthHeaders, GoogleDeviceCode, GoogleOAuthFlow, ImportEvent, SpotifyTarget, YtmClient,
-    SPOTIFY_LIKED_ID,
+    find_downloaded_google_client_json, is_ytdlp_available, open_url_in_browser,
+    parse_google_client_json, parse_spotify_url, parse_ytm_cookie_input, poll_google_device_token,
+    request_google_device_code, run_spotify_import_job, start_google_desktop_pkce_login,
+    start_spotify_pkce_login, AuthHeaders, GoogleDeviceCode, GoogleOAuthFlow, ImportEvent,
+    SpotifyTarget, YtmClient, SPOTIFY_LIKED_ID,
 };
 use futures_core::Stream;
 use iced::clipboard;
@@ -112,6 +113,7 @@ pub struct AetherApp {
     paths: AppPaths,
     settings: Settings,
     auth_store: AuthStore,
+    oauth_client: OAuthClientConfig,
     db: Arc<Database>,
     ytm: Arc<YtmClient>,
     lyrics_svc: Arc<LyricsService>,
@@ -197,6 +199,8 @@ pub struct AetherApp {
     ytm_oauth_flow: GoogleOAuthFlow,
     ytm_oauth_client_id: String,
     ytm_oauth_client_secret: String,
+    editing_google_oauth: bool,
+    editing_spotify_client: bool,
     ytm_device_pending: Option<GoogleDeviceCode>,
     ytm_oauth_gen: u64,
     ytm_oauth_cancel: Option<Arc<AtomicBool>>,
@@ -229,6 +233,7 @@ impl AetherApp {
         let paths = AppPaths::discover().expect("XDG directories unavailable");
         let settings = Settings::load(&paths);
         let auth_store = AuthStore::load(&paths);
+        let oauth_client = OAuthClientConfig::load(&paths);
         let db = Arc::new(Database::open(&paths.db_path).expect("SQLite init failed"));
         let ytm = Arc::new(YtmClient::new().expect("HTTP client init failed"));
         ytm.set_auth_paths(paths.clone());
@@ -236,19 +241,32 @@ impl AetherApp {
             ytm.set_auth(AuthHeaders::from_ytm_account(ytm_auth));
         }
 
-        let (ytm_oauth_client_id, ytm_oauth_client_secret, ytm_oauth_flow) = auth_store
-            .ytm
-            .as_ref()
-            .and_then(|y| y.oauth.as_ref())
-            .map(|o| {
-                let flow = if o.flow == "desktop" {
-                    GoogleOAuthFlow::DesktopLoopback
-                } else {
-                    GoogleOAuthFlow::DeviceTv
+        let (ytm_oauth_client_id, ytm_oauth_client_secret, ytm_oauth_flow) =
+            if oauth_client.has_google() {
+                let flow = match oauth_client.google_flow.as_deref() {
+                    Some("device") => GoogleOAuthFlow::DeviceTv,
+                    _ => GoogleOAuthFlow::DesktopLoopback,
                 };
-                (o.client_id.clone(), o.client_secret.clone(), flow)
-            })
-            .unwrap_or_default();
+                (
+                    oauth_client.google_client_id.clone().unwrap_or_default(),
+                    oauth_client.google_client_secret.clone().unwrap_or_default(),
+                    flow,
+                )
+            } else {
+                auth_store
+                    .ytm
+                    .as_ref()
+                    .and_then(|y| y.oauth.as_ref())
+                    .map(|o| {
+                        let flow = if o.flow == "device" {
+                            GoogleOAuthFlow::DeviceTv
+                        } else {
+                            GoogleOAuthFlow::DesktopLoopback
+                        };
+                        (o.client_id.clone(), o.client_secret.clone(), flow)
+                    })
+                    .unwrap_or_default()
+            };
 
         let lyrics_svc = Arc::new(LyricsService::new(Arc::clone(&db), Arc::clone(&ytm)));
         let audio_cache = Arc::new(AudioCacheManager::new(
@@ -271,16 +289,17 @@ impl AetherApp {
 
         let ytm_signed_in = auth_store.ytm.is_some();
         let sp_signed_in = auth_store.spotify.is_some();
-        let spotify_client_id_input = auth_store
-            .spotify
-            .as_ref()
-            .map(|s| s.client_id.clone())
+        let spotify_client_id_input = oauth_client
+            .spotify_client_id
+            .clone()
+            .or_else(|| auth_store.spotify.as_ref().map(|s| s.client_id.clone()))
             .unwrap_or_default();
 
         let mut app = Self {
             paths,
             settings,
             auth_store,
+            oauth_client,
             db,
             ytm,
             lyrics_svc,
@@ -358,6 +377,8 @@ impl AetherApp {
             ytm_oauth_flow,
             ytm_oauth_client_id,
             ytm_oauth_client_secret,
+            editing_google_oauth: false,
+            editing_spotify_client: false,
             ytm_device_pending: None,
             ytm_oauth_gen: 0,
             ytm_oauth_cancel: None,
@@ -1148,6 +1169,47 @@ impl AetherApp {
                 self.ytm_auth_error = None;
                 Task::none()
             }
+            Message::ToggleEditGoogleOAuthApp => {
+                self.editing_google_oauth = !self.editing_google_oauth;
+                self.ytm_auth_error = None;
+                Task::none()
+            }
+            Message::AutoDetectGoogleClientJson => {
+                if let Some((path, parsed)) = find_downloaded_google_client_json() {
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("client_secret.json")
+                        .to_string();
+                    let flow = parsed
+                        .detected_flow
+                        .unwrap_or(GoogleOAuthFlow::DesktopLoopback);
+                    self.ytm_oauth_client_id = parsed.client_id.clone();
+                    if !parsed.client_secret.is_empty() {
+                        self.ytm_oauth_client_secret = parsed.client_secret.clone();
+                    }
+                    self.ytm_oauth_flow = flow;
+                    self.oauth_client.google_client_id = Some(parsed.client_id);
+                    self.oauth_client.google_client_secret = (!self.ytm_oauth_client_secret.trim().is_empty())
+                        .then(|| self.ytm_oauth_client_secret.clone());
+                    self.oauth_client.google_flow = Some(flow.as_str().to_string());
+                    self.save_oauth_client();
+                    self.editing_google_oauth = false;
+                    self.ytm_auth_error = None;
+                    self.show_toast(&format!("Loaded {fname} — click Sign in with Google"));
+                } else {
+                    self.ytm_auth_error = Some(
+                        "No client_secret*.json found in ~/Downloads. Download it from Google Cloud Console or paste it into Client ID."
+                            .to_string(),
+                    );
+                }
+                Task::none()
+            }
+            Message::ToggleEditSpotifyClientId => {
+                self.editing_spotify_client = !self.editing_spotify_client;
+                self.spotify_auth_error = None;
+                Task::none()
+            }
             Message::StartYtmOAuth => {
                 let cid = self.ytm_oauth_client_id.trim().to_string();
                 let csec = self.ytm_oauth_client_secret.trim().to_string();
@@ -1155,6 +1217,12 @@ impl AetherApp {
                     self.ytm_auth_error = Some("Enter your Google OAuth Client ID first.".to_string());
                     return Task::none();
                 }
+                self.oauth_client.google_client_id = Some(cid.clone());
+                self.oauth_client.google_client_secret = (!csec.is_empty()).then(|| csec.clone());
+                self.oauth_client.google_flow = Some(self.ytm_oauth_flow.as_str().to_string());
+                self.save_oauth_client();
+                self.editing_google_oauth = false;
+
                 if let Some(prev) = self.ytm_oauth_cancel.take() {
                     prev.store(true, Ordering::Relaxed);
                 }
@@ -1370,6 +1438,9 @@ impl AetherApp {
                         Some("Enter your Spotify Client ID first.".to_string());
                     return Task::none();
                 }
+                self.oauth_client.spotify_client_id = Some(cid.clone());
+                self.save_oauth_client();
+                self.editing_spotify_client = false;
                 self.spotify_connecting = true;
                 self.spotify_auth_error = None;
                 let http = self.ytm.http().clone();
@@ -1929,6 +2000,9 @@ impl AetherApp {
                     &self.settings,
                     self.cached_bytes,
                     self.ytdlp_available,
+                    &self.oauth_client,
+                    self.editing_google_oauth,
+                    self.editing_spotify_client,
                     self.auth_store.ytm.as_ref(),
                     self.ytm_auth_tab,
                     self.ytm_oauth_flow,
@@ -2106,6 +2180,12 @@ impl AetherApp {
     fn save_auth_store(&self) {
         if let Err(err) = self.auth_store.save(&self.paths) {
             tracing::warn!("Failed saving auth.json: {err}");
+        }
+    }
+
+    fn save_oauth_client(&self) {
+        if let Err(err) = self.oauth_client.save(&self.paths) {
+            tracing::warn!("Failed saving oauth_client.json: {err}");
         }
     }
 

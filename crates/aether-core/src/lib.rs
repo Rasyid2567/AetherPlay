@@ -4,7 +4,7 @@ pub mod db;
 pub mod models;
 pub mod palette;
 
-pub use auth::{AuthStore, SpotifyAuth, YtmAccountAuth, YtmOAuthSession};
+pub use auth::{AuthStore, OAuthClientConfig, SpotifyAuth, YtmAccountAuth, YtmOAuthSession};
 pub use config::{AppPaths, Settings};
 pub use db::{AudioCacheEntry, CachedLyrics, Database};
 pub use models::{

@@ -1,5 +1,5 @@
-use aether_core::{AudioQuality, Settings, SpotifyAuth, YtmAccountAuth};
-use aether_ytm::{GoogleDeviceCode, GoogleOAuthFlow, GOOGLE_REDIRECT_URI, SPOTIFY_REDIRECT_URI};
+use aether_core::{AudioQuality, OAuthClientConfig, Settings, SpotifyAuth, YtmAccountAuth};
+use aether_ytm::{GoogleDeviceCode, GoogleOAuthFlow, SPOTIFY_REDIRECT_URI};
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input, toggler, Row};
 use iced::{Alignment, Color, Element, Length};
 
@@ -12,6 +12,9 @@ pub fn view<'a>(
     settings: &Settings,
     cache_bytes: u64,
     ytdlp_available: bool,
+    oauth_client: &OAuthClientConfig,
+    editing_google_oauth: bool,
+    editing_spotify_client: bool,
     ytm_auth: Option<&YtmAccountAuth>,
     ytm_auth_tab: YtmAuthTab,
     ytm_oauth_flow: GoogleOAuthFlow,
@@ -152,53 +155,6 @@ pub fn view<'a>(
 
         match ytm_auth_tab {
             YtmAuthTab::OAuth2 => {
-                let flow_pills = row![
-                    button(
-                        text(GoogleOAuthFlow::DeviceTv.label())
-                            .size(11.5)
-                            .font(theme::font_medium()),
-                    )
-                    .padding([5, 12])
-                    .style(theme::pill_button(
-                        pal,
-                        ytm_oauth_flow == GoogleOAuthFlow::DeviceTv
-                    ))
-                    .on_press(Message::YtmOAuthFlowSelected(GoogleOAuthFlow::DeviceTv)),
-                    button(
-                        text(GoogleOAuthFlow::DesktopLoopback.label())
-                            .size(11.5)
-                            .font(theme::font_medium()),
-                    )
-                    .padding([5, 12])
-                    .style(theme::pill_button(
-                        pal,
-                        ytm_oauth_flow == GoogleOAuthFlow::DesktopLoopback
-                    ))
-                    .on_press(Message::YtmOAuthFlowSelected(
-                        GoogleOAuthFlow::DesktopLoopback
-                    )),
-                ]
-                .spacing(8);
-
-                let hint = match ytm_oauth_flow {
-                    GoogleOAuthFlow::DeviceTv => "Google Cloud Console -> enable YouTube Data API v3 -> OAuth client type 'TVs and Limited Input devices'. Tip: paste downloaded client_secret.json into Client ID to auto-fill.",
-                    GoogleOAuthFlow::DesktopLoopback => {
-                        "Google Cloud Console -> enable YouTube Data API v3 -> OAuth client type 'Desktop app' (or paste client_secret.json). Opens browser with loopback callback."
-                    }
-                };
-
-                col = col
-                    .push(flow_pills)
-                    .push(text(hint).size(12).color(pal.text_muted));
-
-                if ytm_oauth_flow == GoogleOAuthFlow::DesktopLoopback {
-                    col = col.push(
-                        text(format!("Redirect URI: {GOOGLE_REDIRECT_URI}"))
-                            .size(11.5)
-                            .color(pal.text_secondary),
-                    );
-                }
-
                 if let Some(dev) = ytm_device_pending {
                     let (url_txt, url_shaping) = theme::safe_text(&dev.verification_url);
                     let (code_txt, code_shaping) = theme::safe_text(&dev.user_code);
@@ -255,23 +211,37 @@ pub fn view<'a>(
                         .width(Length::Fill)
                         .style(theme::card_container(pal)),
                     );
-                } else {
+                } else if oauth_client.has_google() && !editing_google_oauth {
+                    let subtitle = match ytm_oauth_flow {
+                        GoogleOAuthFlow::DesktopLoopback => {
+                            "Opens your browser directly to sign in with Google."
+                        }
+                        GoogleOAuthFlow::DeviceTv => {
+                            "Generates a Google device code and opens your browser to authorize."
+                        }
+                    };
                     let mut action_row = row![
                         button(
                             text(if ytm_connecting {
-                                "Waiting for Google sign-in..."
+                                "Waiting for browser..."
                             } else {
-                                "Sign in with Google OAuth2"
+                                "Sign in with Google"
                             })
                             .size(12.5)
                             .font(theme::font_semibold()),
                         )
-                        .padding([9, 16])
+                        .padding([9, 18])
                         .style(theme::white_pill_button())
-                        .on_press_maybe(
-                            (!ytm_connecting && !ytm_oauth_client_id.trim().is_empty())
-                                .then_some(Message::StartYtmOAuth)
-                        ),
+                        .on_press_maybe((!ytm_connecting).then_some(Message::StartYtmOAuth)),
+                        button(
+                            text("Edit OAuth App")
+                                .size(12)
+                                .font(theme::font_medium())
+                                .color(pal.text_secondary),
+                        )
+                        .padding([9, 14])
+                        .style(theme::pill_button(pal, false))
+                        .on_press(Message::ToggleEditGoogleOAuthApp),
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center);
@@ -291,6 +261,118 @@ pub fn view<'a>(
                     }
 
                     col = col
+                        .push(text(subtitle).size(12).color(pal.text_muted))
+                        .push(action_row);
+                } else {
+                    let setup_tools = row![
+                        button(
+                            text("Open Google Cloud Console")
+                                .size(11.5)
+                                .font(theme::font_medium())
+                                .color(pal.text),
+                        )
+                        .padding([6, 12])
+                        .style(theme::pill_button(pal, false))
+                        .on_press(Message::OpenExternalUrl(
+                            "https://console.cloud.google.com/apis/credentials".to_string()
+                        )),
+                        button(
+                            text("Auto-detect client_secret.json (Downloads)")
+                                .size(11.5)
+                                .font(theme::font_medium())
+                                .color(pal.text),
+                        )
+                        .padding([6, 12])
+                        .style(theme::pill_button(pal, false))
+                        .on_press(Message::AutoDetectGoogleClientJson),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+
+                    let flow_pills = row![
+                        button(
+                            text(GoogleOAuthFlow::DesktopLoopback.label())
+                                .size(11.5)
+                                .font(theme::font_medium()),
+                        )
+                        .padding([5, 12])
+                        .style(theme::pill_button(
+                            pal,
+                            ytm_oauth_flow == GoogleOAuthFlow::DesktopLoopback
+                        ))
+                        .on_press(Message::YtmOAuthFlowSelected(
+                            GoogleOAuthFlow::DesktopLoopback
+                        )),
+                        button(
+                            text(GoogleOAuthFlow::DeviceTv.label())
+                                .size(11.5)
+                                .font(theme::font_medium()),
+                        )
+                        .padding([5, 12])
+                        .style(theme::pill_button(
+                            pal,
+                            ytm_oauth_flow == GoogleOAuthFlow::DeviceTv
+                        ))
+                        .on_press(Message::YtmOAuthFlowSelected(GoogleOAuthFlow::DeviceTv)),
+                    ]
+                    .spacing(8);
+
+                    let hint = match ytm_oauth_flow {
+                        GoogleOAuthFlow::DesktopLoopback => "1-time setup: enable YouTube Data API v3, create an OAuth Client ID ('Desktop app' — auto loopback port), then click Auto-detect or paste client_secret.json below.",
+                        GoogleOAuthFlow::DeviceTv => "1-time setup: enable YouTube Data API v3, create an OAuth Client ID ('TVs and Limited Input devices'), then click Auto-detect or paste client_secret.json below.",
+                    };
+
+                    let mut action_row = row![
+                        button(
+                            text(if ytm_connecting {
+                                "Waiting for browser..."
+                            } else {
+                                "Save & Sign in with Google"
+                            })
+                            .size(12.5)
+                            .font(theme::font_semibold()),
+                        )
+                        .padding([9, 16])
+                        .style(theme::white_pill_button())
+                        .on_press_maybe(
+                            (!ytm_connecting && !ytm_oauth_client_id.trim().is_empty())
+                                .then_some(Message::StartYtmOAuth)
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center);
+
+                    if oauth_client.has_google() {
+                        action_row = action_row.push(
+                            button(
+                                text("Cancel Edit")
+                                    .size(12)
+                                    .font(theme::font_medium())
+                                    .color(pal.text_secondary),
+                            )
+                            .padding([9, 14])
+                            .style(theme::pill_button(pal, false))
+                            .on_press(Message::ToggleEditGoogleOAuthApp),
+                        );
+                    }
+                    if ytm_connecting {
+                        action_row = action_row.push(
+                            button(
+                                text("Cancel Login")
+                                    .size(12)
+                                    .font(theme::font_medium())
+                                    .color(pal.text_secondary),
+                            )
+                            .padding([9, 14])
+                            .style(theme::pill_button(pal, false))
+                            .on_press(Message::CancelYtmOAuth),
+                        );
+                    }
+
+                    col = col
+                        .push(text(hint).size(12).color(pal.text_muted))
+                        .push(setup_tools)
+                        .push(flow_pills)
                         .push(
                             row![
                                 text_input(
@@ -424,7 +506,88 @@ pub fn view<'a>(
         ]
         .spacing(8)
         .into()
+    } else if oauth_client.has_spotify() && !editing_spotify_client {
+        let mut col = column![
+            text("Spotify OAuth 2.0 PKCE")
+                .size(14)
+                .font(theme::font_semibold())
+                .color(pal.text),
+            text("Opens your browser directly to sign in with Spotify OAuth PKCE.")
+                .size(12)
+                .color(pal.text_muted),
+            row![
+                button(
+                    text(if spotify_connecting {
+                        "Waiting browser..."
+                    } else {
+                        "Sign in with Spotify"
+                    })
+                    .size(12)
+                    .font(theme::font_semibold()),
+                )
+                .padding([9, 16])
+                .style(theme::white_pill_button())
+                .on_press_maybe((!spotify_connecting).then_some(Message::ConnectSpotifyAccount)),
+                button(
+                    text("Edit Client ID")
+                        .size(12)
+                        .font(theme::font_medium())
+                        .color(pal.text_secondary),
+                )
+                .padding([9, 14])
+                .style(theme::pill_button(pal, false))
+                .on_press(Message::ToggleEditSpotifyClientId),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        if let Some(err) = spotify_auth_error {
+            let (err_txt, err_shaping) = theme::safe_text(err);
+            col = col.push(
+                text(err_txt)
+                    .size(12)
+                    .shaping(err_shaping)
+                    .color(Color::from_rgb8(0xF8, 0x71, 0x71)),
+            );
+        }
+        col.into()
     } else {
+        let mut action_row = row![
+            button(
+                text(if spotify_connecting {
+                    "Waiting browser..."
+                } else {
+                    "Save & Sign in with Spotify"
+                })
+                .size(12)
+                .font(theme::font_semibold()),
+            )
+            .padding([9, 16])
+            .style(theme::pill_button(pal, false))
+            .on_press_maybe(
+                (!spotify_connecting && !spotify_client_id_input.trim().is_empty())
+                    .then_some(Message::ConnectSpotifyAccount)
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        if oauth_client.has_spotify() {
+            action_row = action_row.push(
+                button(
+                    text("Cancel")
+                        .size(12)
+                        .font(theme::font_medium())
+                        .color(pal.text_secondary),
+                )
+                .padding([9, 14])
+                .style(theme::pill_button(pal, false))
+                .on_press(Message::ToggleEditSpotifyClientId),
+            );
+        }
+
         let mut col = column![
             column![
                 text("Spotify OAuth 2.0 PKCE (Optional for Private Playlists & Likes)")
@@ -446,21 +609,7 @@ pub fn view<'a>(
                     .size(12.5)
                     .style(theme::liner_input(pal))
                     .width(Length::Fill),
-                button(
-                    text(if spotify_connecting {
-                        "Waiting browser..."
-                    } else {
-                        "Connect with Spotify"
-                    })
-                    .size(12)
-                    .font(theme::font_semibold()),
-                )
-                .padding([9, 16])
-                .style(theme::pill_button(pal, false))
-                .on_press_maybe(
-                    (!spotify_connecting && !spotify_client_id_input.trim().is_empty())
-                        .then_some(Message::ConnectSpotifyAccount)
-                ),
+                action_row,
             ]
             .spacing(10)
             .align_y(Alignment::Center),

@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,7 +18,7 @@ pub const GOOGLE_DEVICE_CODE_URL: &str = "https://www.youtube.com/o/oauth2/devic
 pub const GOOGLE_DEVICE_CODE_FALLBACK_URL: &str = "https://oauth2.googleapis.com/device/code";
 pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
-pub const GOOGLE_REDIRECT_URI: &str = "http://127.0.0.1:8899/callback";
+pub const GOOGLE_REDIRECT_URI: &str = "http://127.0.0.1/callback";
 
 const OAUTH_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:88.0) Gecko/20100101 Firefox/88.0 Cobalt/Version";
@@ -25,11 +26,11 @@ const OAUTH_USER_AGENT: &str =
 /// Supported Google OAuth 2.0 flows for YouTube Music sign-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GoogleOAuthFlow {
-    /// TVs & Limited Input devices (`https://www.google.com/device`) — matches `ytmusicapi`.
+    /// Desktop App OAuth2 Loopback (`http://127.0.0.1:<port>/callback`) with PKCE S256 (1-click direct browser sign-in).
     #[default]
-    DeviceTv,
-    /// Desktop App OAuth2 Loopback (`http://127.0.0.1:8899/callback`) with PKCE S256.
     DesktopLoopback,
+    /// TVs & Limited Input devices (`https://www.google.com/device`).
+    DeviceTv,
 }
 
 impl GoogleOAuthFlow {
@@ -104,16 +105,69 @@ pub fn parse_google_client_json(raw: &str) -> Option<ParsedGoogleClient> {
 }
 
 /// Builds the Google OAuth 2.0 Authorization Code URL with PKCE S256 for Desktop Loopback login.
-pub fn build_google_desktop_auth_url(client_id: &str, challenge: &str, state: &str) -> String {
+pub fn build_google_desktop_auth_url(
+    client_id: &str,
+    redirect_uri: &str,
+    challenge: &str,
+    state: &str,
+) -> String {
     format!(
         "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&access_type=offline&prompt=consent&state={}",
         GOOGLE_AUTH_URL,
         percent_encode(client_id.trim()),
-        percent_encode(GOOGLE_REDIRECT_URI),
+        percent_encode(redirect_uri),
         percent_encode(GOOGLE_OAUTH_SCOPE),
         percent_encode(challenge),
         percent_encode(state),
     )
+}
+
+/// Searches `$XDG_DOWNLOAD_DIR` / `$HOME/Downloads` for Google Cloud `client_secret*.json` (newest first).
+pub fn find_downloaded_google_client_json() -> Option<(PathBuf, ParsedGoogleClient)> {
+    let mut dirs = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_DOWNLOAD_DIR") {
+        if !xdg.trim().is_empty() {
+            dirs.push(PathBuf::from(xdg));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(home).join("Downloads"));
+    }
+
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if fname.starts_with("client_secret") && fname.ends_with(".json") {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                candidates.push((mtime, path));
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Some(parsed) = parse_google_client_json(&raw) {
+                return Some((path, parsed));
+            }
+        }
+    }
+    None
 }
 
 /// Opens a URL in the user's default Linux browser without blocking.
@@ -278,7 +332,7 @@ pub async fn poll_google_device_token(
     }
 }
 
-/// Runs Desktop App Browser Loopback OAuth 2.0 + PKCE (`http://127.0.0.1:8899/callback`).
+/// Runs Desktop App Browser Loopback OAuth 2.0 + PKCE on an ephemeral `127.0.0.1:<port>/callback` URI.
 pub async fn start_google_desktop_pkce_login(
     http: &reqwest::Client,
     client_id: &str,
@@ -291,13 +345,15 @@ pub async fn start_google_desktop_pkce_login(
         bail!("Enter your Google OAuth Client ID first.");
     }
 
-    let listener = TcpListener::bind("127.0.0.1:8899")
+    let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .context("Failed to bind OAuth callback port 127.0.0.1:8899")?;
+        .context("Failed to bind ephemeral loopback OAuth listener on 127.0.0.1")?;
+    let port = listener.local_addr()?.port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
 
     let (verifier, challenge) = generate_pkce_pair();
     let state = random_url_token(24);
-    let auth_url = build_google_desktop_auth_url(cid, &challenge, &state);
+    let auth_url = build_google_desktop_auth_url(cid, &redirect_uri, &challenge, &state);
     open_url_in_browser(&auth_url);
 
     let (code, got_state) = accept_google_callback(listener, cancel).await?;
@@ -308,7 +364,7 @@ pub async fn start_google_desktop_pkce_login(
     let mut pairs = vec![
         ("grant_type", "authorization_code"),
         ("code", code.as_str()),
-        ("redirect_uri", GOOGLE_REDIRECT_URI),
+        ("redirect_uri", redirect_uri.as_str()),
         ("client_id", cid),
         ("code_verifier", verifier.as_str()),
     ];
@@ -536,14 +592,15 @@ mod tests {
 
     #[test]
     fn builds_google_desktop_pkce_url_with_required_params() {
-        let url = build_google_desktop_auth_url("cid_1", "chall_1", "st_1");
+        let redir = "http://127.0.0.1:43210/callback";
+        let url = build_google_desktop_auth_url("cid_1", redir, "chall_1", "st_1");
         assert!(url.starts_with(GOOGLE_AUTH_URL));
         assert!(url.contains("client_id=cid_1"));
         assert!(url.contains("code_challenge=chall_1"));
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("access_type=offline"));
         assert!(url.contains("prompt=consent"));
-        assert!(url.contains(&format!("redirect_uri={}", percent_encode(GOOGLE_REDIRECT_URI))));
+        assert!(url.contains(&format!("redirect_uri={}", percent_encode(redir))));
         assert!(url.contains(&format!("scope={}", percent_encode(GOOGLE_OAUTH_SCOPE))));
     }
 }

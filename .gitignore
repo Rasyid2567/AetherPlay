@@ -4,3 +4,7 @@
 *.db-shm
 *.db-wal
 .DS_Store
+.env
+.env.local
+client_secret*.json
+oauth_client.json

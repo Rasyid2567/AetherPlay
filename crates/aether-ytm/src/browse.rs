@@ -4,7 +4,7 @@ use aether_core::{
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use crate::client::{YtmClient, PROFILE_WEB_REMIX};
+use crate::client::YtmClient;
 use crate::parser::{
     extract_best_thumbnail, extract_runs_text, parse_home_sections, parse_playlist_panel_video,
     parse_responsive_list_item, parse_search_results,
@@ -28,21 +28,13 @@ impl YtmClient {
     /// Fetches YouTube Music's Home feed (merging Explore shelves if logged out and sparse).
     pub async fn fetch_home(&self) -> Result<Vec<HomeSection>> {
         let home = self
-            .post_innertube(
-                "browse",
-                &PROFILE_WEB_REMIX,
-                json!({ "browseId": "FEmusic_home" }),
-            )
+            .post_web_remix_or_public("browse", json!({ "browseId": "FEmusic_home" }))
             .await?;
         let mut sections = parse_home_sections(&home);
 
         if sections.len() < 2 {
             if let Ok(explore) = self
-                .post_innertube(
-                    "browse",
-                    &PROFILE_WEB_REMIX,
-                    json!({ "browseId": "FEmusic_explore" }),
-                )
+                .post_web_remix_or_public("browse", json!({ "browseId": "FEmusic_explore" }))
                 .await
             {
                 for sec in parse_home_sections(&explore) {
@@ -70,21 +62,26 @@ impl YtmClient {
             body["params"] = json!(p);
         }
 
-        let raw = self
-            .post_innertube("search", &PROFILE_WEB_REMIX, body)
-            .await?;
+        let raw = self.post_web_remix_or_public("search", body).await?;
         Ok(parse_search_results(&raw))
     }
 
     /// Fetches album, playlist, or artist details and track listing.
     pub async fn browse_collection(&self, browse_id: &str) -> Result<CollectionDetail> {
-        let raw = self
-            .post_innertube(
-                "browse",
-                &PROFILE_WEB_REMIX,
-                json!({ "browseId": browse_id }),
-            )
-            .await?;
+        let raw_res = self
+            .post_web_remix_or_public("browse", json!({ "browseId": browse_id }))
+            .await;
+
+        let raw = match raw_res {
+            Ok(val) => val,
+            Err(err) => {
+                if self.is_oauth() && (browse_id.starts_with("VL") || browse_id.starts_with("PL"))
+                {
+                    return self.fetch_oauth_playlist_detail(browse_id).await;
+                }
+                return Err(err);
+            }
+        };
 
         let kind = if browse_id.starts_with("MPREb_") {
             CollectionKind::Album
@@ -151,6 +148,17 @@ impl YtmClient {
             }
         }
 
+        if tracks.is_empty()
+            && self.is_oauth()
+            && (browse_id.starts_with("VLPL") || browse_id.starts_with("PL"))
+        {
+            if let Ok(api_detail) = self.fetch_oauth_playlist_detail(browse_id).await {
+                if !api_detail.tracks.is_empty() {
+                    return Ok(api_detail);
+                }
+            }
+        }
+
         Ok(CollectionDetail {
             browse_id: browse_id.to_string(),
             kind,
@@ -173,9 +181,8 @@ impl YtmClient {
             .unwrap_or_else(|| format!("RDAMVM{video_id}"));
 
         let raw = self
-            .post_innertube(
+            .post_web_remix_or_public(
                 "next",
-                &PROFILE_WEB_REMIX,
                 json!({
                     "videoId": video_id,
                     "playlistId": radio_id,
@@ -205,9 +212,8 @@ impl YtmClient {
     /// Fetches timed or plain lyrics directly from YouTube Music's `MPLYt_...` endpoint.
     pub async fn fetch_ytm_lyrics(&self, video_id: &str) -> Result<Option<YtmRawLyrics>> {
         let next = self
-            .post_innertube(
+            .post_web_remix_or_public(
                 "next",
-                &PROFILE_WEB_REMIX,
                 json!({
                     "videoId": video_id,
                     "isAudioOnly": true
@@ -238,11 +244,7 @@ impl YtmClient {
         };
 
         let browse = self
-            .post_innertube(
-                "browse",
-                &PROFILE_WEB_REMIX,
-                json!({ "browseId": browse_id }),
-            )
+            .post_web_remix_or_public("browse", json!({ "browseId": browse_id }))
             .await?;
 
         let Some(sections) = browse
