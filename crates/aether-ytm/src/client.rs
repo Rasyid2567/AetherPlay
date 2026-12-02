@@ -2,11 +2,12 @@ use std::fmt;
 use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aether_core::YtmAccountAuth;
+use aether_core::{AppPaths, AuthStore, YtmAccountAuth, YtmOAuthSession};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use crate::auth::compute_sapisidhash;
+use crate::google_oauth::refresh_google_oauth_token;
 
 const INNERTUBE_BASE: &str = "https://music.youtube.com/youtubei/v1";
 const YT_INNERTUBE_BASE: &str = "https://www.youtube.com/youtubei/v1";
@@ -18,6 +19,7 @@ pub struct AuthHeaders {
     pub sapisid: Option<String>,
     pub authorization: Option<String>,
     pub x_goog_authuser: Option<String>,
+    pub oauth: Option<YtmOAuthSession>,
 }
 
 impl fmt::Debug for AuthHeaders {
@@ -26,6 +28,7 @@ impl fmt::Debug for AuthHeaders {
             .field("cookie", &self.cookie.as_ref().map(|_| "<redacted>"))
             .field("sapisid", &self.sapisid.as_ref().map(|_| "<redacted>"))
             .field("x_goog_authuser", &self.x_goog_authuser)
+            .field("oauth", &self.oauth)
             .finish()
     }
 }
@@ -33,14 +36,18 @@ impl fmt::Debug for AuthHeaders {
 impl AuthHeaders {
     pub fn from_ytm_account(auth: &YtmAccountAuth) -> Self {
         Self {
-            cookie: Some(auth.cookie.clone()),
-            sapisid: Some(auth.sapisid.clone()),
+            cookie: (!auth.cookie.is_empty()).then(|| auth.cookie.clone()),
+            sapisid: (!auth.sapisid.is_empty()).then(|| auth.sapisid.clone()),
             authorization: None,
-            x_goog_authuser: Some(auth.authuser.clone()),
+            x_goog_authuser: (!auth.authuser.is_empty()).then(|| auth.authuser.clone()),
+            oauth: auth.oauth.clone(),
         }
     }
 
     pub fn is_valid(&self) -> bool {
+        if self.oauth.is_some() {
+            return true;
+        }
         self.cookie
             .as_deref()
             .map(|c| !c.trim().is_empty())
@@ -163,6 +170,7 @@ pub const PROFILE_TV_EMBEDDED: ClientProfile = ClientProfile {
 pub struct YtmClient {
     http: reqwest::Client,
     auth: RwLock<AuthHeaders>,
+    auth_paths: RwLock<Option<AppPaths>>,
     visitor_data: RwLock<Option<String>>,
 }
 
@@ -177,6 +185,7 @@ impl YtmClient {
         Ok(Self {
             http,
             auth: RwLock::new(AuthHeaders::default()),
+            auth_paths: RwLock::new(None),
             visitor_data: RwLock::new(None),
         })
     }
@@ -191,12 +200,25 @@ impl YtmClient {
         }
     }
 
+    pub fn set_auth_paths(&self, paths: AppPaths) {
+        if let Ok(mut guard) = self.auth_paths.write() {
+            *guard = Some(paths);
+        }
+    }
+
     pub fn clear_auth(&self) {
         self.set_auth(AuthHeaders::default());
     }
 
     pub fn is_authenticated(&self) -> bool {
         self.auth.read().map(|g| g.is_valid()).unwrap_or(false)
+    }
+
+    pub fn current_oauth_token(&self) -> Option<String> {
+        self.auth
+            .read()
+            .ok()
+            .and_then(|g| g.oauth.as_ref().map(|o| o.access_token.clone()))
     }
 
     fn cached_visitor_data(&self) -> Option<String> {
@@ -301,7 +323,7 @@ impl YtmClient {
         } else {
             INNERTUBE_BASE
         };
-        let url = format!("{base}/{endpoint}?prettyPrint=false");
+        let url = format!("{base}/{endpoint}?prettyPrint=false&alt=json");
         let vd = self.cached_visitor_data();
 
         if let Some(obj) = body.as_object_mut() {
@@ -316,6 +338,40 @@ impl YtmClient {
         } else {
             "https://music.youtube.com"
         };
+
+        // Refresh Google OAuth access token outside lock if expiring within 60s.
+        let mut oauth_to_use = if send_auth {
+            self.auth.read().ok().and_then(|g| g.oauth.clone())
+        } else {
+            None
+        };
+
+        if let Some(ref oauth) = oauth_to_use {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if now + 60 >= oauth.expires_at && oauth.refresh_token.is_some() {
+                match refresh_google_oauth_token(&self.http, oauth).await {
+                    Ok(fresh) => {
+                        if let Ok(mut guard) = self.auth.write() {
+                            guard.oauth = Some(fresh.clone());
+                        }
+                        if let Some(paths) = self.auth_paths.read().ok().and_then(|p| p.clone()) {
+                            let mut store = AuthStore::load(&paths);
+                            if let Some(ref mut ytm_acct) = store.ytm {
+                                ytm_acct.oauth = Some(fresh.clone());
+                                let _ = store.save(&paths);
+                            }
+                        }
+                        oauth_to_use = Some(fresh);
+                    }
+                    Err(err) => {
+                        tracing::warn!("Google OAuth token auto-refresh failed: {err}");
+                    }
+                }
+            }
+        }
 
         let mut req = self
             .http
@@ -340,7 +396,21 @@ impl YtmClient {
         }
 
         if send_auth {
-            if let Ok(auth) = self.auth.read() {
+            if let Some(oauth) = oauth_to_use {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let token_type = if oauth.token_type.is_empty() {
+                    "Bearer"
+                } else {
+                    oauth.token_type.as_str()
+                };
+                req = req
+                    .header("Authorization", format!("{token_type} {}", oauth.access_token))
+                    .header("X-Goog-Request-Time", ts.to_string())
+                    .header("Cookie", "SOCS=CAI");
+            } else if let Ok(auth) = self.auth.read() {
                 if let Some(cookie) = &auth.cookie {
                     req = req.header("Cookie", cookie);
                     req = req.header("X-Origin", origin);

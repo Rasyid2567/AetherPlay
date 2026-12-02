@@ -7,11 +7,18 @@ use aether_core::{
     YtmLibrarySnapshot,
 };
 use aether_lyrics::LyricsDocument;
-use aether_ytm::ImportEvent;
+use aether_ytm::{GoogleDeviceCode, GoogleOAuthFlow, ImportEvent};
 use iced::{keyboard, window, Size};
 
 use crate::mpris::MprisCommand;
 use crate::thumb_cache::LoadedThumb;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum YtmAuthTab {
+    #[default]
+    OAuth2,
+    BrowserCookie,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Page {
@@ -134,6 +141,22 @@ pub enum Message {
     ClearAudioCache,
 
     // Accounts & Auth
+    YtmAuthTabSelected(YtmAuthTab),
+    YtmOAuthFlowSelected(GoogleOAuthFlow),
+    YtmOAuthClientIdChanged(String),
+    YtmOAuthClientSecretChanged(String),
+    StartYtmOAuth,
+    YtmDeviceCodeReady {
+        gen: u64,
+        result: Result<GoogleDeviceCode, String>,
+    },
+    YtmOAuthCompleted {
+        gen: u64,
+        result: Result<(YtmAccountAuth, YtmAccountInfo), String>,
+    },
+    CancelYtmOAuth,
+    CopyText(String),
+    OpenExternalUrl(String),
     YtmCookieInputChanged(String),
     ConnectYtmAccount,
     YtmAccountConnected(Result<(YtmAccountAuth, YtmAccountInfo), String>),

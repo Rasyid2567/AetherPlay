@@ -8,36 +8,86 @@ use crate::parser::{extract_best_thumbnail, extract_runs_text, parse_library_ite
 impl YtmClient {
     /// Verifies signed-in YouTube Music credentials and fetches user account profile info.
     pub async fn fetch_account_info(&self) -> Result<YtmAccountInfo> {
-        let raw = self
+        let menu_res = self
             .post_innertube("account/account_menu", &PROFILE_WEB_REMIX, json!({}))
-            .await?;
+            .await;
 
-        let header = find_active_account_header(&raw).ok_or_else(|| {
-            anyhow::anyhow!(
-                "YouTube Music returned no signed-in account header. Your cookies may be expired or logged out."
-            )
-        })?;
+        if let Ok(ref raw) = menu_res {
+            if let Some(header) = find_active_account_header(raw) {
+                let name = header
+                    .get("accountName")
+                    .and_then(extract_runs_text)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "YouTube Music User".to_string());
 
-        let name = header
-            .get("accountName")
-            .and_then(extract_runs_text)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "YouTube Music User".to_string());
+                let handle = header
+                    .get("channelHandle")
+                    .and_then(extract_runs_text)
+                    .or_else(|| header.get("email").and_then(extract_runs_text));
 
-        let handle = header
-            .get("channelHandle")
-            .and_then(extract_runs_text)
-            .or_else(|| header.get("email").and_then(extract_runs_text));
+                let avatar_url = header
+                    .get("accountPhoto")
+                    .and_then(extract_best_thumbnail);
 
-        let avatar_url = header
-            .get("accountPhoto")
-            .and_then(extract_best_thumbnail);
+                return Ok(YtmAccountInfo {
+                    name,
+                    handle,
+                    avatar_url,
+                });
+            }
+        }
 
-        Ok(YtmAccountInfo {
-            name,
-            handle,
-            avatar_url,
-        })
+        // Fallback for Google OAuth 2.0 Bearer sessions when account_menu omits header.
+        if let Some(token) = self.current_oauth_token() {
+            if let Ok(resp) = self
+                .http()
+                .get("https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true")
+                .bearer_auth(&token)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        if let Some(item) = val.pointer("/items/0/snippet") {
+                            let name = item
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("YouTube Music User")
+                                .to_string();
+                            let handle = item
+                                .get("customUrl")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            let avatar_url = item
+                                .pointer("/thumbnails/default/url")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            return Ok(YtmAccountInfo {
+                                name,
+                                handle,
+                                avatar_url,
+                            });
+                        }
+                        return Ok(YtmAccountInfo {
+                            name: "Google Account".to_string(),
+                            handle: Some("YouTube Music OAuth 2.0".to_string()),
+                            avatar_url: None,
+                        });
+                    }
+                } else {
+                    let st = resp.status();
+                    bail!("Google OAuth token verification failed ({st}). Ensure YouTube Data API v3 is enabled and your Google account is added as a Test User if the app is in Testing mode.");
+                }
+            }
+        }
+
+        if let Err(err) = menu_res {
+            return Err(err);
+        }
+
+        bail!(
+            "YouTube Music returned no signed-in account header. Your session may be expired or logged out."
+        )
     }
 
     /// Fetches user's saved & created playlists from `FEmusic_liked_playlists`.

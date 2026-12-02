@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -15,11 +16,14 @@ use aether_lyrics::{LyricsDocument, LyricsService};
 use aether_ytm::{
     ensure_fresh_spotify_token, fetch_sponsor_segments, fetch_spotify_liked_payload,
     fetch_spotify_oauth_payload, fetch_spotify_public, fetch_spotify_user_playlists,
-    is_ytdlp_available, parse_spotify_url, parse_ytm_cookie_input, run_spotify_import_job,
-    start_spotify_pkce_login, AuthHeaders, ImportEvent, SpotifyTarget, YtmClient,
+    is_ytdlp_available, open_url_in_browser, parse_google_client_json, parse_spotify_url,
+    parse_ytm_cookie_input, poll_google_device_token, request_google_device_code,
+    run_spotify_import_job, start_google_desktop_pkce_login, start_spotify_pkce_login,
+    AuthHeaders, GoogleDeviceCode, GoogleOAuthFlow, ImportEvent, SpotifyTarget, YtmClient,
     SPOTIFY_LIKED_ID,
 };
 use futures_core::Stream;
+use iced::clipboard;
 use iced::gradient::{self, Linear};
 use iced::keyboard::{self, key::Named};
 use iced::widget::{column, container, operation, row, space, stack, text, Id};
@@ -29,7 +33,7 @@ use iced::{
 };
 use tokio::sync::mpsc;
 
-use crate::message::{Message, Page, ResolvedTarget};
+use crate::message::{Message, Page, ResolvedTarget, YtmAuthTab};
 use crate::mpris::{MprisCommand, MprisController, MprisSnapshot};
 use crate::theme::{self, AetherPalette};
 use crate::thumb_cache::{fetch_and_decode_thumb, ThumbCache, ThumbSize};
@@ -189,6 +193,13 @@ pub struct AetherApp {
     toast: Option<(String, Instant)>,
 
     // Phase 2: Accounts, Library Sync & Spotify Import
+    ytm_auth_tab: YtmAuthTab,
+    ytm_oauth_flow: GoogleOAuthFlow,
+    ytm_oauth_client_id: String,
+    ytm_oauth_client_secret: String,
+    ytm_device_pending: Option<GoogleDeviceCode>,
+    ytm_oauth_gen: u64,
+    ytm_oauth_cancel: Option<Arc<AtomicBool>>,
     ytm_cookie_input: String,
     ytm_connecting: bool,
     ytm_auth_error: Option<String>,
@@ -220,9 +231,24 @@ impl AetherApp {
         let auth_store = AuthStore::load(&paths);
         let db = Arc::new(Database::open(&paths.db_path).expect("SQLite init failed"));
         let ytm = Arc::new(YtmClient::new().expect("HTTP client init failed"));
+        ytm.set_auth_paths(paths.clone());
         if let Some(ytm_auth) = &auth_store.ytm {
             ytm.set_auth(AuthHeaders::from_ytm_account(ytm_auth));
         }
+
+        let (ytm_oauth_client_id, ytm_oauth_client_secret, ytm_oauth_flow) = auth_store
+            .ytm
+            .as_ref()
+            .and_then(|y| y.oauth.as_ref())
+            .map(|o| {
+                let flow = if o.flow == "desktop" {
+                    GoogleOAuthFlow::DesktopLoopback
+                } else {
+                    GoogleOAuthFlow::DeviceTv
+                };
+                (o.client_id.clone(), o.client_secret.clone(), flow)
+            })
+            .unwrap_or_default();
 
         let lyrics_svc = Arc::new(LyricsService::new(Arc::clone(&db), Arc::clone(&ytm)));
         let audio_cache = Arc::new(AudioCacheManager::new(
@@ -328,6 +354,13 @@ impl AetherApp {
             target_palette: AccentPalette::default(),
             palette_lerping: false,
             toast: None,
+            ytm_auth_tab: YtmAuthTab::OAuth2,
+            ytm_oauth_flow,
+            ytm_oauth_client_id,
+            ytm_oauth_client_secret,
+            ytm_device_pending: None,
+            ytm_oauth_gen: 0,
+            ytm_oauth_cancel: None,
             ytm_cookie_input: String::new(),
             ytm_connecting: false,
             ytm_auth_error: None,
@@ -1084,6 +1117,169 @@ impl AetherApp {
             }
 
             // Accounts & Auth
+            Message::YtmAuthTabSelected(tab) => {
+                self.ytm_auth_tab = tab;
+                self.ytm_auth_error = None;
+                Task::none()
+            }
+            Message::YtmOAuthFlowSelected(flow) => {
+                self.ytm_oauth_flow = flow;
+                self.ytm_auth_error = None;
+                Task::none()
+            }
+            Message::YtmOAuthClientIdChanged(val) => {
+                if let Some(parsed) = parse_google_client_json(&val) {
+                    self.ytm_oauth_client_id = parsed.client_id;
+                    if !parsed.client_secret.is_empty() {
+                        self.ytm_oauth_client_secret = parsed.client_secret;
+                    }
+                    if let Some(flow) = parsed.detected_flow {
+                        self.ytm_oauth_flow = flow;
+                    }
+                    self.show_toast("Parsed Google OAuth client JSON");
+                } else {
+                    self.ytm_oauth_client_id = val;
+                }
+                self.ytm_auth_error = None;
+                Task::none()
+            }
+            Message::YtmOAuthClientSecretChanged(val) => {
+                self.ytm_oauth_client_secret = val;
+                self.ytm_auth_error = None;
+                Task::none()
+            }
+            Message::StartYtmOAuth => {
+                let cid = self.ytm_oauth_client_id.trim().to_string();
+                let csec = self.ytm_oauth_client_secret.trim().to_string();
+                if cid.is_empty() {
+                    self.ytm_auth_error = Some("Enter your Google OAuth Client ID first.".to_string());
+                    return Task::none();
+                }
+                if let Some(prev) = self.ytm_oauth_cancel.take() {
+                    prev.store(true, Ordering::Relaxed);
+                }
+                self.ytm_oauth_gen = self.ytm_oauth_gen.wrapping_add(1);
+                let gen = self.ytm_oauth_gen;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.ytm_oauth_cancel = Some(Arc::clone(&cancel));
+                self.ytm_connecting = true;
+                self.ytm_auth_error = None;
+                self.ytm_device_pending = None;
+                let http = self.ytm.http().clone();
+
+                match self.ytm_oauth_flow {
+                    GoogleOAuthFlow::DeviceTv => Task::perform(
+                        async move {
+                            request_google_device_code(&http, &cid)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        move |result| Message::YtmDeviceCodeReady { gen, result },
+                    ),
+                    GoogleOAuthFlow::DesktopLoopback => Task::perform(
+                        async move {
+                            let session =
+                                start_google_desktop_pkce_login(&http, &cid, &csec, cancel)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                            let probe = YtmClient::new().map_err(|e| e.to_string())?;
+                            let tmp_acct = YtmAccountAuth::from_oauth(session.clone(), None);
+                            probe.set_auth(AuthHeaders::from_ytm_account(&tmp_acct));
+                            let info = probe
+                                .fetch_account_info()
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let full = YtmAccountAuth::from_oauth(session, Some(&info));
+                            Ok((full, info))
+                        },
+                        move |result| Message::YtmOAuthCompleted { gen, result },
+                    ),
+                }
+            }
+            Message::YtmDeviceCodeReady { gen, result } => {
+                if gen != self.ytm_oauth_gen {
+                    return Task::none();
+                }
+                match result {
+                    Ok(device) => {
+                        open_url_in_browser(&device.verification_url);
+                        self.ytm_device_pending = Some(device.clone());
+                        let cid = self.ytm_oauth_client_id.trim().to_string();
+                        let csec = self.ytm_oauth_client_secret.trim().to_string();
+                        let cancel = self
+                            .ytm_oauth_cancel
+                            .clone()
+                            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                        let http = self.ytm.http().clone();
+                        Task::perform(
+                            async move {
+                                let session =
+                                    poll_google_device_token(&http, &cid, &csec, &device, cancel)
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                let probe = YtmClient::new().map_err(|e| e.to_string())?;
+                                let tmp_acct = YtmAccountAuth::from_oauth(session.clone(), None);
+                                probe.set_auth(AuthHeaders::from_ytm_account(&tmp_acct));
+                                let info = probe
+                                    .fetch_account_info()
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                let full = YtmAccountAuth::from_oauth(session, Some(&info));
+                                Ok((full, info))
+                            },
+                            move |result| Message::YtmOAuthCompleted { gen, result },
+                        )
+                    }
+                    Err(e) => {
+                        self.ytm_connecting = false;
+                        self.ytm_device_pending = None;
+                        self.ytm_oauth_cancel = None;
+                        self.ytm_auth_error = Some(e);
+                        Task::none()
+                    }
+                }
+            }
+            Message::YtmOAuthCompleted { gen, result } => {
+                if gen != self.ytm_oauth_gen {
+                    return Task::none();
+                }
+                self.ytm_connecting = false;
+                self.ytm_device_pending = None;
+                self.ytm_oauth_cancel = None;
+                match result {
+                    Ok((acct, info)) => {
+                        self.ytm.set_auth(AuthHeaders::from_ytm_account(&acct));
+                        self.auth_store.ytm = Some(acct);
+                        self.save_auth_store();
+                        self.ytm_auth_error = None;
+                        self.show_toast(&format!("Signed in with Google OAuth2 as {}", info.name));
+                        self.home_loading = true;
+                        self.library_syncing = true;
+                        Task::batch([self.fetch_home_task(), self.sync_ytm_library_task()])
+                    }
+                    Err(e) => {
+                        self.ytm_auth_error = Some(e);
+                        Task::none()
+                    }
+                }
+            }
+            Message::CancelYtmOAuth => {
+                if let Some(cancel) = self.ytm_oauth_cancel.take() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                self.ytm_oauth_gen = self.ytm_oauth_gen.wrapping_add(1);
+                self.ytm_connecting = false;
+                self.ytm_device_pending = None;
+                Task::none()
+            }
+            Message::CopyText(txt) => {
+                self.show_toast("Copied code to clipboard");
+                clipboard::write(txt)
+            }
+            Message::OpenExternalUrl(url) => {
+                open_url_in_browser(&url);
+                Task::none()
+            }
             Message::YtmCookieInputChanged(val) => {
                 self.ytm_cookie_input = val;
                 self.ytm_auth_error = None;
@@ -1106,6 +1302,7 @@ impl AetherApp {
                             cookie: parsed.cookie,
                             sapisid: parsed.sapisid,
                             authuser: parsed.authuser,
+                            oauth: None,
                             account_name: None,
                             account_handle: None,
                             avatar_url: None,
@@ -1147,6 +1344,11 @@ impl AetherApp {
                 }
             }
             Message::DisconnectYtmAccount => {
+                if let Some(cancel) = self.ytm_oauth_cancel.take() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                self.ytm_device_pending = None;
+                self.ytm_connecting = false;
                 self.auth_store.ytm = None;
                 self.save_auth_store();
                 self.ytm.clear_auth();
@@ -1728,6 +1930,11 @@ impl AetherApp {
                     self.cached_bytes,
                     self.ytdlp_available,
                     self.auth_store.ytm.as_ref(),
+                    self.ytm_auth_tab,
+                    self.ytm_oauth_flow,
+                    &self.ytm_oauth_client_id,
+                    &self.ytm_oauth_client_secret,
+                    self.ytm_device_pending.as_ref(),
                     &self.ytm_cookie_input,
                     self.ytm_connecting,
                     self.ytm_auth_error.as_deref(),

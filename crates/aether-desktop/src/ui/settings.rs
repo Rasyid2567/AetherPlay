@@ -1,9 +1,9 @@
 use aether_core::{AudioQuality, Settings, SpotifyAuth, YtmAccountAuth};
-use aether_ytm::SPOTIFY_REDIRECT_URI;
+use aether_ytm::{GoogleDeviceCode, GoogleOAuthFlow, GOOGLE_REDIRECT_URI, SPOTIFY_REDIRECT_URI};
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input, toggler, Row};
 use iced::{Alignment, Color, Element, Length};
 
-use crate::message::{Message, Page};
+use crate::message::{Message, Page, YtmAuthTab};
 use crate::theme::{self, AetherPalette};
 use crate::ui::{icon, Icon};
 
@@ -13,6 +13,11 @@ pub fn view<'a>(
     cache_bytes: u64,
     ytdlp_available: bool,
     ytm_auth: Option<&YtmAccountAuth>,
+    ytm_auth_tab: YtmAuthTab,
+    ytm_oauth_flow: GoogleOAuthFlow,
+    ytm_oauth_client_id: &str,
+    ytm_oauth_client_secret: &str,
+    ytm_device_pending: Option<&GoogleDeviceCode>,
     ytm_cookie_input: &str,
     ytm_connecting: bool,
     ytm_auth_error: Option<&str>,
@@ -59,7 +64,7 @@ pub fn view<'a>(
         let sub = acct
             .account_handle
             .as_deref()
-            .unwrap_or("Signed in · Library, Likes & Premium 256kbps AAC enabled");
+            .unwrap_or("Signed in · Library, Likes & Personalized Home synced");
         let (sub_txt, sub_shaping) = theme::safe_text(sub);
 
         column![
@@ -75,7 +80,7 @@ pub fn view<'a>(
                         container(
                             row![
                                 icon(Icon::Check, 11.0, pal.accent),
-                                text("Connected")
+                                text(acct.auth_method_label())
                                     .size(11)
                                     .font(theme::font_medium())
                                     .color(pal.accent),
@@ -120,38 +125,233 @@ pub fn view<'a>(
         .spacing(8)
         .into()
     } else {
+        let mode_tabs = row![
+            button(text("OAuth 2.0").size(11.5).font(theme::font_medium()))
+                .padding([5, 12])
+                .style(theme::pill_button(pal, ytm_auth_tab == YtmAuthTab::OAuth2))
+                .on_press(Message::YtmAuthTabSelected(YtmAuthTab::OAuth2)),
+            button(text("Browser Cookie").size(11.5).font(theme::font_medium()))
+                .padding([5, 12])
+                .style(theme::pill_button(pal, ytm_auth_tab == YtmAuthTab::BrowserCookie))
+                .on_press(Message::YtmAuthTabSelected(YtmAuthTab::BrowserCookie)),
+        ]
+        .spacing(6);
+
         let mut col = column![
-            column![
+            row![
                 text("YouTube Music Account")
                     .size(14)
                     .font(theme::font_semibold())
                     .color(pal.text),
-                text("Paste your Cookie header, HTTP headers, or Copy-as-cURL from music.youtube.com DevTools Network to sync Personalized Home, Library, Likes & Premium audio.")
-                    .size(12)
-                    .color(pal.text_muted),
+                space().width(Length::Fill),
+                mode_tabs,
             ]
-            .spacing(3),
-            row![
-                text_input("Paste Cookie header or curl 'https://music.youtube.com/...' ", ytm_cookie_input)
-                    .on_input(Message::YtmCookieInputChanged)
-                    .on_submit(Message::ConnectYtmAccount)
-                    .padding([9, 13])
-                    .size(12.5)
-                    .style(theme::liner_input(pal))
-                    .width(Length::Fill),
-                button(
-                    text(if ytm_connecting { "Verifying..." } else { "Connect" })
-                        .size(12)
-                        .font(theme::font_semibold()),
-                )
-                .padding([9, 16])
-                .style(theme::white_pill_button())
-                .on_press_maybe((!ytm_connecting && !ytm_cookie_input.trim().is_empty()).then_some(Message::ConnectYtmAccount)),
-            ]
-            .spacing(10)
             .align_y(Alignment::Center),
         ]
         .spacing(10);
+
+        match ytm_auth_tab {
+            YtmAuthTab::OAuth2 => {
+                let flow_pills = row![
+                    button(
+                        text(GoogleOAuthFlow::DeviceTv.label())
+                            .size(11.5)
+                            .font(theme::font_medium()),
+                    )
+                    .padding([5, 12])
+                    .style(theme::pill_button(
+                        pal,
+                        ytm_oauth_flow == GoogleOAuthFlow::DeviceTv
+                    ))
+                    .on_press(Message::YtmOAuthFlowSelected(GoogleOAuthFlow::DeviceTv)),
+                    button(
+                        text(GoogleOAuthFlow::DesktopLoopback.label())
+                            .size(11.5)
+                            .font(theme::font_medium()),
+                    )
+                    .padding([5, 12])
+                    .style(theme::pill_button(
+                        pal,
+                        ytm_oauth_flow == GoogleOAuthFlow::DesktopLoopback
+                    ))
+                    .on_press(Message::YtmOAuthFlowSelected(
+                        GoogleOAuthFlow::DesktopLoopback
+                    )),
+                ]
+                .spacing(8);
+
+                let hint = match ytm_oauth_flow {
+                    GoogleOAuthFlow::DeviceTv => "Google Cloud Console -> enable YouTube Data API v3 -> OAuth client type 'TVs and Limited Input devices'. Tip: paste downloaded client_secret.json into Client ID to auto-fill.",
+                    GoogleOAuthFlow::DesktopLoopback => {
+                        "Google Cloud Console -> enable YouTube Data API v3 -> OAuth client type 'Desktop app' (or paste client_secret.json). Opens browser with loopback callback."
+                    }
+                };
+
+                col = col
+                    .push(flow_pills)
+                    .push(text(hint).size(12).color(pal.text_muted));
+
+                if ytm_oauth_flow == GoogleOAuthFlow::DesktopLoopback {
+                    col = col.push(
+                        text(format!("Redirect URI: {GOOGLE_REDIRECT_URI}"))
+                            .size(11.5)
+                            .color(pal.text_secondary),
+                    );
+                }
+
+                if let Some(dev) = ytm_device_pending {
+                    let (url_txt, url_shaping) = theme::safe_text(&dev.verification_url);
+                    let (code_txt, code_shaping) = theme::safe_text(&dev.user_code);
+                    col = col.push(
+                        container(
+                            column![
+                                text("Enter this code in your browser to authorize AetherPlay:")
+                                    .size(12.5)
+                                    .color(pal.text_secondary),
+                                row![
+                                    container(
+                                        text(code_txt)
+                                            .size(22)
+                                            .font(theme::font_bold())
+                                            .shaping(code_shaping)
+                                            .color(pal.accent),
+                                    )
+                                    .padding([8, 16])
+                                    .style(theme::card_container(pal)),
+                                    button(text("Copy Code").size(12).font(theme::font_medium()))
+                                        .padding([8, 13])
+                                        .style(theme::pill_button(pal, false))
+                                        .on_press(Message::CopyText(dev.user_code.clone())),
+                                    button(
+                                        text(format!("Open {}", url_txt))
+                                            .size(12)
+                                            .font(theme::font_semibold())
+                                            .shaping(url_shaping),
+                                    )
+                                    .padding([8, 14])
+                                    .style(theme::white_pill_button())
+                                    .on_press(Message::OpenExternalUrl(
+                                        dev.verification_url.clone()
+                                    )),
+                                    button(
+                                        text("Cancel")
+                                            .size(12)
+                                            .font(theme::font_medium())
+                                            .color(pal.text_secondary),
+                                    )
+                                    .padding([8, 12])
+                                    .style(theme::pill_button(pal, false))
+                                    .on_press(Message::CancelYtmOAuth),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                                text("Waiting for Google OAuth confirmation...")
+                                    .size(11.5)
+                                    .color(pal.text_muted),
+                            ]
+                            .spacing(10),
+                        )
+                        .padding(14)
+                        .width(Length::Fill)
+                        .style(theme::card_container(pal)),
+                    );
+                } else {
+                    let mut action_row = row![
+                        button(
+                            text(if ytm_connecting {
+                                "Waiting for Google sign-in..."
+                            } else {
+                                "Sign in with Google OAuth2"
+                            })
+                            .size(12.5)
+                            .font(theme::font_semibold()),
+                        )
+                        .padding([9, 16])
+                        .style(theme::white_pill_button())
+                        .on_press_maybe(
+                            (!ytm_connecting && !ytm_oauth_client_id.trim().is_empty())
+                                .then_some(Message::StartYtmOAuth)
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center);
+
+                    if ytm_connecting {
+                        action_row = action_row.push(
+                            button(
+                                text("Cancel")
+                                    .size(12)
+                                    .font(theme::font_medium())
+                                    .color(pal.text_secondary),
+                            )
+                            .padding([9, 14])
+                            .style(theme::pill_button(pal, false))
+                            .on_press(Message::CancelYtmOAuth),
+                        );
+                    }
+
+                    col = col
+                        .push(
+                            row![
+                                text_input(
+                                    "Google OAuth Client ID (or paste client_secret.json)",
+                                    ytm_oauth_client_id
+                                )
+                                .on_input(Message::YtmOAuthClientIdChanged)
+                                .padding([9, 13])
+                                .size(12.5)
+                                .style(theme::liner_input(pal))
+                                .width(Length::FillPortion(3)),
+                                text_input("Client Secret", ytm_oauth_client_secret)
+                                    .on_input(Message::YtmOAuthClientSecretChanged)
+                                    .on_submit(Message::StartYtmOAuth)
+                                    .secure(true)
+                                    .padding([9, 13])
+                                    .size(12.5)
+                                    .style(theme::liner_input(pal))
+                                    .width(Length::FillPortion(2)),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(action_row);
+                }
+            }
+            YtmAuthTab::BrowserCookie => {
+                col = col
+                    .push(
+                        text("Fallback: paste your Cookie header, HTTP headers, or Copy-as-cURL from music.youtube.com DevTools Network.")
+                            .size(12)
+                            .color(pal.text_muted),
+                    )
+                    .push(
+                        row![
+                            text_input(
+                                "Paste Cookie header or curl 'https://music.youtube.com/...' ",
+                                ytm_cookie_input
+                            )
+                            .on_input(Message::YtmCookieInputChanged)
+                            .on_submit(Message::ConnectYtmAccount)
+                            .padding([9, 13])
+                            .size(12.5)
+                            .style(theme::liner_input(pal))
+                            .width(Length::Fill),
+                            button(
+                                text(if ytm_connecting { "Verifying..." } else { "Connect" })
+                                    .size(12)
+                                    .font(theme::font_semibold()),
+                            )
+                            .padding([9, 16])
+                            .style(theme::white_pill_button())
+                            .on_press_maybe(
+                                (!ytm_connecting && !ytm_cookie_input.trim().is_empty())
+                                    .then_some(Message::ConnectYtmAccount)
+                            ),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    );
+            }
+        }
 
         if let Some(err) = ytm_auth_error {
             let (err_txt, err_shaping) = theme::safe_text(err);

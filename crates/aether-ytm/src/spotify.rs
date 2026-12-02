@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Semaphore};
 
-use crate::auth::{generate_pkce_pair, percent_encode, random_url_token};
+use crate::auth::{encode_form_params, generate_pkce_pair, percent_decode, percent_encode, random_url_token};
 use crate::client::YtmClient;
 
 pub const SPOTIFY_REDIRECT_URI: &str = "http://127.0.0.1:8898/callback";
@@ -419,30 +419,6 @@ async fn accept_oauth_callback(listener: TcpListener) -> Result<(String, Option<
     }
     let c = code.context("No authorization code in Spotify callback")?;
     Ok((c, state))
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
 }
 
 async fn fetch_spotify_profile_name(http: &reqwest::Client, access_token: &str) -> Result<String> {
@@ -1016,14 +992,6 @@ fn token_jaccard(a: &str, b: &str) -> f32 {
     let inter = sa.intersection(&sb).count() as f32;
     let union = sa.union(&sb).count() as f32;
     inter / union
-}
-
-fn encode_form_params(pairs: &[(&str, &str)]) -> String {
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
-        .collect::<Vec<_>>()
-        .join("&")
 }
 
 fn unix_now() -> i64 {

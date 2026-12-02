@@ -202,6 +202,40 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
+/// Decodes `application/x-www-form-urlencoded` or URI query percent escapes.
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Encodes `(key, value)` pairs as `application/x-www-form-urlencoded`.
+pub fn encode_form_params(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// Reads `byte_len` cryptographically random bytes from `/dev/urandom` and encodes URL-safely.
 pub fn random_url_token(byte_len: usize) -> String {
     let mut buf = vec![0u8; byte_len.max(16)];
