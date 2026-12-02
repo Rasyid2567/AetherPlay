@@ -1,18 +1,56 @@
+use std::fmt;
 use std::sync::RwLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aether_core::YtmAccountAuth;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+
+use crate::auth::compute_sapisidhash;
 
 const INNERTUBE_BASE: &str = "https://music.youtube.com/youtubei/v1";
 const YT_INNERTUBE_BASE: &str = "https://www.youtube.com/youtubei/v1";
 
-/// Authentication headers placeholder (expanded in Phase 2 for Google/YTM login).
-#[derive(Debug, Clone, Default)]
+/// Authentication headers for signed-in Google / YouTube Music InnerTube requests.
+#[derive(Clone, Default)]
 pub struct AuthHeaders {
     pub cookie: Option<String>,
+    pub sapisid: Option<String>,
     pub authorization: Option<String>,
     pub x_goog_authuser: Option<String>,
+}
+
+impl fmt::Debug for AuthHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthHeaders")
+            .field("cookie", &self.cookie.as_ref().map(|_| "<redacted>"))
+            .field("sapisid", &self.sapisid.as_ref().map(|_| "<redacted>"))
+            .field("x_goog_authuser", &self.x_goog_authuser)
+            .finish()
+    }
+}
+
+impl AuthHeaders {
+    pub fn from_ytm_account(auth: &YtmAccountAuth) -> Self {
+        Self {
+            cookie: Some(auth.cookie.clone()),
+            sapisid: Some(auth.sapisid.clone()),
+            authorization: None,
+            x_goog_authuser: Some(auth.authuser.clone()),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.cookie
+            .as_deref()
+            .map(|c| !c.trim().is_empty())
+            .unwrap_or(false)
+            && self
+                .sapisid
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+    }
 }
 
 /// InnerTube client profile descriptor for browsing vs audio stream resolution.
@@ -153,6 +191,14 @@ impl YtmClient {
         }
     }
 
+    pub fn clear_auth(&self) {
+        self.set_auth(AuthHeaders::default());
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.auth.read().map(|g| g.is_valid()).unwrap_or(false)
+    }
+
     fn cached_visitor_data(&self) -> Option<String> {
         self.visitor_data.read().ok().and_then(|g| g.clone())
     }
@@ -237,7 +283,18 @@ impl YtmClient {
         &self,
         endpoint: &str,
         profile: &ClientProfile,
+        body: Value,
+    ) -> Result<Value> {
+        self.post_innertube_with_auth(endpoint, profile, body, profile.name == "WEB_REMIX")
+            .await
+    }
+
+    pub(crate) async fn post_innertube_with_auth(
+        &self,
+        endpoint: &str,
+        profile: &ClientProfile,
         mut body: Value,
+        send_auth: bool,
     ) -> Result<Value> {
         let base = if profile.use_yt_domain {
             YT_INNERTUBE_BASE
@@ -253,6 +310,12 @@ impl YtmClient {
                 Self::build_context(profile, vd.as_deref()),
             );
         }
+
+        let origin = if profile.use_yt_domain {
+            "https://www.youtube.com"
+        } else {
+            "https://music.youtube.com"
+        };
 
         let mut req = self
             .http
@@ -276,15 +339,24 @@ impl YtmClient {
                 .header("Referer", "https://www.youtube.com/");
         }
 
-        if let Ok(auth) = self.auth.read() {
-            if let Some(cookie) = &auth.cookie {
-                req = req.header("Cookie", cookie);
-            }
-            if let Some(authorization) = &auth.authorization {
-                req = req.header("Authorization", authorization);
-            }
-            if let Some(user) = &auth.x_goog_authuser {
-                req = req.header("X-Goog-AuthUser", user);
+        if send_auth {
+            if let Ok(auth) = self.auth.read() {
+                if let Some(cookie) = &auth.cookie {
+                    req = req.header("Cookie", cookie);
+                    req = req.header("X-Origin", origin);
+                    let authuser = auth.x_goog_authuser.as_deref().unwrap_or("0");
+                    req = req.header("X-Goog-AuthUser", authuser);
+
+                    if let Some(sapisid) = &auth.sapisid {
+                        let ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        req = req.header("Authorization", compute_sapisidhash(sapisid, origin, ts));
+                    } else if let Some(authorization) = &auth.authorization {
+                        req = req.header("Authorization", authorization);
+                    }
+                }
             }
         }
 

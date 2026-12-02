@@ -96,6 +96,9 @@ impl YtmClient {
 
         let header = raw
             .pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer")
+            .or_else(|| raw.pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicEditablePlaylistDetailHeaderRenderer/header/musicResponsiveHeaderRenderer"))
+            .or_else(|| raw.pointer("/header/musicEditablePlaylistDetailHeaderRenderer/header/musicDetailHeaderRenderer"))
+            .or_else(|| raw.pointer("/header/musicEditablePlaylistDetailHeaderRenderer/header/musicResponsiveHeaderRenderer"))
             .or_else(|| raw.pointer("/header/musicDetailHeaderRenderer"))
             .or_else(|| raw.pointer("/header/musicImmersiveHeaderRenderer"))
             .or_else(|| raw.pointer("/header/musicVisualHeaderRenderer"));

@@ -13,6 +13,7 @@ pub fn view<'a>(
     thumbs: &ThumbCache,
     is_playing: bool,
     is_buffering: bool,
+    is_liked: bool,
     pos_secs: f64,
     dur_secs: f64,
     volume: f64,
@@ -64,9 +65,19 @@ pub fn view<'a>(
     .style(theme::subtle_button(pal))
     .on_press(Message::ToggleLyricsFullscreen);
 
+    let heart_btn = button(icon(
+        if is_liked { Icon::HeartFilled } else { Icon::Heart },
+        15.0,
+        if is_liked { pal.accent } else { pal.text_muted },
+    ))
+    .padding(6)
+    .style(theme::subtle_button(pal))
+    .on_press(Message::ToggleLikeTrack(track.clone()));
+
     let left: Element<'a, Message> = if let Some(msg) = toast {
         row![
             container(track_info).width(Length::FillPortion(2)),
+            heart_btn,
             container(
                 text(msg.to_string())
                     .size(11)
@@ -76,12 +87,16 @@ pub fn view<'a>(
             .padding([4, 10])
             .style(theme::toast_pill(pal)),
         ]
-        .spacing(10)
+        .spacing(8)
         .align_y(Alignment::Center)
         .width(Length::FillPortion(3))
         .into()
     } else {
-        container(track_info).width(Length::FillPortion(3)).into()
+        row![container(track_info).width(Length::Fill), heart_btn]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Length::FillPortion(3))
+            .into()
     };
 
     let repeat_icon = match repeat {
@@ -227,6 +242,8 @@ pub fn view<'a>(
 /// Borderless Apple Music / Liner transparent bottom controls for fullscreen lyrics.
 #[allow(clippy::too_many_arguments)]
 pub fn fullscreen_view<'a>(
+    active_track: Option<&Track>,
+    is_liked: bool,
     is_playing: bool,
     pos_secs: f64,
     dur_secs: f64,
@@ -340,6 +357,18 @@ pub fn fullscreen_view<'a>(
 
     let right_controls = row![
         space().width(Length::Fill),
+        button(icon(
+            if is_liked { Icon::HeartFilled } else { Icon::Heart },
+            15.5,
+            if is_liked {
+                pal.accent
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.65)
+            },
+        ))
+        .padding(7)
+        .style(theme::subtle_button(pal))
+        .on_press_maybe(active_track.map(|t| Message::ToggleLikeTrack(t.clone()))),
         button(icon(
             Icon::Queue,
             16.0,

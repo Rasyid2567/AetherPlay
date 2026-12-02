@@ -69,6 +69,25 @@ impl YtmClient {
     ) -> Result<ResolvedStream> {
         let _ = self.ensure_visitor_data().await;
 
+        let mut errors = Vec::new();
+        if self.is_authenticated() && matches!(quality, AudioQuality::Auto | AudioQuality::High) {
+            match self
+                .try_profile_stream(video_id, quality, &PROFILE_ANDROID_MUSIC, true)
+                .await
+            {
+                Ok(stream) if stream.bitrate >= 200_000 => return Ok(stream),
+                Ok(stream) => {
+                    tracing::debug!(
+                        "Authenticated ANDROID_MUSIC returned {} bps (<200kbps), continuing standard waterfall",
+                        stream.bitrate
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!("Authenticated ANDROID_MUSIC probe failed: {err}");
+                }
+            }
+        }
+
         let profiles: [&ClientProfile; 5] = [
             &PROFILE_VISIONOS,
             &PROFILE_ANDROID,
@@ -77,9 +96,11 @@ impl YtmClient {
             &PROFILE_ANDROID_MUSIC,
         ];
 
-        let mut errors = Vec::new();
         for profile in profiles {
-            match self.try_profile_stream(video_id, quality, profile).await {
+            match self
+                .try_profile_stream(video_id, quality, profile, false)
+                .await
+            {
                 Ok(stream) => return Ok(stream),
                 Err(err) => {
                     tracing::debug!("Stream resolve failed via {}: {err}", profile.name);
@@ -109,6 +130,7 @@ impl YtmClient {
         video_id: &str,
         quality: AudioQuality,
         profile: &ClientProfile,
+        send_auth: bool,
     ) -> Result<ResolvedStream> {
         let body = json!({
             "videoId": video_id,
@@ -116,7 +138,9 @@ impl YtmClient {
             "contentCheckOk": true,
         });
 
-        let resp = self.post_innertube("player", profile, body).await?;
+        let resp = self
+            .post_innertube_with_auth("player", profile, body, send_auth)
+            .await?;
         let status = resp
             .pointer("/playabilityStatus/status")
             .and_then(Value::as_str)

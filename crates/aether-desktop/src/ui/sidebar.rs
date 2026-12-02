@@ -10,6 +10,7 @@ pub fn view<'a>(
     collapsed: bool,
     queue_count: usize,
     cache_mb: f64,
+    ytm_account_name: Option<&str>,
     pal: AetherPalette,
 ) -> Element<'a, Message> {
     let width = if collapsed { 68.0 } else { 220.0 };
@@ -37,6 +38,7 @@ pub fn view<'a>(
     let nav_items = [
         (Icon::Home, "Home", Page::Home),
         (Icon::Search, "Search", Page::Search),
+        (Icon::Library, "Library", Page::Library),
         (Icon::Lyrics, "Lyrics", Page::Lyrics),
         (Icon::Settings, "Settings", Page::Settings),
     ];
@@ -58,6 +60,7 @@ pub fn view<'a>(
 
     for (ic, label, page) in nav_items {
         let is_active = match (active_page, &page) {
+            (Page::LocalPlaylist(_), Page::Library) => true,
             (Page::Collection(_), Page::Home) => false,
             _ => active_page == &page,
         };
@@ -105,7 +108,40 @@ pub fn view<'a>(
         .on_press(Message::ToggleSidebar)
         .into()
     } else {
+        let acct_label = ytm_account_name.unwrap_or("Connect Account");
+        let (acct_txt, acct_shaping) = theme::safe_text(acct_label);
+        let acct_btn = button(
+            row![
+                icon(
+                    Icon::User,
+                    14.0,
+                    if ytm_account_name.is_some() {
+                        pal.accent
+                    } else {
+                        pal.text_muted
+                    }
+                ),
+                text(acct_txt)
+                    .size(12)
+                    .font(theme::font_medium())
+                    .shaping(acct_shaping)
+                    .color(if ytm_account_name.is_some() {
+                        pal.text
+                    } else {
+                        pal.text_secondary
+                    }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([7, 8])
+        .style(theme::nav_button(pal, false))
+        .on_press(Message::Navigate(Page::Settings));
+
         column![
+            acct_btn,
+            space().height(6),
             container(space().height(1))
                 .width(Length::Fill)
                 .style(theme::hairline_rule(pal)),

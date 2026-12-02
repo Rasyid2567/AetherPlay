@@ -2,9 +2,12 @@ use std::time::Instant;
 
 use aether_audio::AudioEvent;
 use aether_core::{
-    AudioQuality, CollectionDetail, HomeSection, SearchFilter, SearchResults, SponsorSegment, Track,
+    AudioQuality, CollectionDetail, HomeSection, LibraryTab, SearchFilter, SearchResults,
+    SpotifyAuth, SpotifyPlaylistSummary, SponsorSegment, Track, YtmAccountAuth, YtmAccountInfo,
+    YtmLibrarySnapshot,
 };
 use aether_lyrics::LyricsDocument;
+use aether_ytm::ImportEvent;
 use iced::{keyboard, window, Size};
 
 use crate::mpris::MprisCommand;
@@ -14,7 +17,9 @@ use crate::thumb_cache::LoadedThumb;
 pub enum Page {
     Home,
     Search,
+    Library,
     Collection(String),
+    LocalPlaylist(String),
     Lyrics,
     Settings,
 }
@@ -127,6 +132,46 @@ pub enum Message {
     ToggleLyricsRomanization(bool),
     SetCacheLimitMb(u64),
     ClearAudioCache,
+
+    // Accounts & Auth
+    YtmCookieInputChanged(String),
+    ConnectYtmAccount,
+    YtmAccountConnected(Result<(YtmAccountAuth, YtmAccountInfo), String>),
+    DisconnectYtmAccount,
+    SpotifyClientIdChanged(String),
+    ConnectSpotifyAccount,
+    SpotifyAccountConnected(Result<SpotifyAuth, String>),
+    DisconnectSpotifyAccount,
+    RefreshSpotifyPlaylists,
+    SpotifyPlaylistsLoaded(Result<(Option<SpotifyAuth>, Vec<SpotifyPlaylistSummary>), String>),
+
+    // Library, Likes & Playlists
+    LibraryTabSelected(LibraryTab),
+    SyncYtmLibrary,
+    YtmLibraryLoaded(Result<YtmLibrarySnapshot, String>),
+    ToggleLikeTrack(Track),
+    LikeSyncCompleted(Result<(), String>),
+    ToggleCreatePlaylistPanel,
+    NewPlaylistNameInput(String),
+    CreateLocalPlaylist,
+    OpenLocalPlaylist(String),
+    RemoveTrackFromLocalPlaylist {
+        playlist_id: String,
+        position: usize,
+    },
+    DeleteLocalPlaylist(String),
+    ExportLocalPlaylistToYtm(String),
+    YtmPlaylistExported(Result<String, String>),
+
+    // Spotify Import
+    ToggleSpotifyImportPanel,
+    SpotifyUrlInputChanged(String),
+    StartSpotifyUrlImport,
+    StartSpotifyOauthPlaylistImport {
+        id: String,
+        name: String,
+    },
+    ImportEvent(ImportEvent),
 
     // Window, keyboard, MPRIS2, notifications
     WindowResized(Size),

@@ -17,6 +17,7 @@ pub struct AppPaths {
     pub thumb_cache_dir: PathBuf,
     pub db_path: PathBuf,
     pub settings_path: PathBuf,
+    pub auth_path: PathBuf,
 }
 
 impl AppPaths {
@@ -42,6 +43,7 @@ impl AppPaths {
         let thumb_cache_dir = cache_dir.join("thumbs");
         let db_path = data_dir.join("aetherplay.db");
         let settings_path = config_dir.join("settings.json");
+        let auth_path = config_dir.join("auth.json");
 
         for dir in [&config_dir, &data_dir, &cache_dir, &audio_cache_dir, &thumb_cache_dir] {
             fs::create_dir_all(dir)
@@ -56,6 +58,7 @@ impl AppPaths {
             thumb_cache_dir,
             db_path,
             settings_path,
+            auth_path,
         })
     }
 }

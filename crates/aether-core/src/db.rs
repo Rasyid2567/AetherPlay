@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -5,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::models::{SponsorSegment, Track};
+use crate::models::{LocalPlaylist, LocalPlaylistDetail, SponsorSegment, Track};
 
 /// Cached lyrics payload stored in SQLite.
 #[derive(Debug, Clone)]
@@ -94,6 +95,34 @@ impl Database {
 
             CREATE INDEX IF NOT EXISTS idx_recent_tracks_played
                 ON recent_tracks(played_at DESC);
+
+            CREATE TABLE IF NOT EXISTS liked_tracks (
+                video_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                liked_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_liked_tracks_at
+                ON liked_tracks(liked_at DESC);
+
+            CREATE TABLE IF NOT EXISTS local_playlists (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                source TEXT NOT NULL,
+                source_id TEXT,
+                thumbnail_url TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS local_playlist_tracks (
+                playlist_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                video_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY (playlist_id, position)
+            );
             "#,
         )?;
         Ok(())
@@ -348,6 +377,304 @@ impl Database {
         tx.commit()?;
         Ok(paths)
     }
+
+    /// Likes or unlikes a track locally in SQLite.
+    pub fn set_track_liked(&self, track: &Track, liked: bool) -> Result<()> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        if liked {
+            let json = serde_json::to_string(track)?;
+            let now = unix_now();
+            conn.execute(
+                "INSERT INTO liked_tracks (video_id, payload_json, liked_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(video_id) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    liked_at = excluded.liked_at",
+                params![track.video_id, json, now],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM liked_tracks WHERE video_id = ?1",
+                params![track.video_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Lists all liked tracks ordered most recently liked first.
+    pub fn list_liked_tracks(&self) -> Result<Vec<Track>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM liked_tracks ORDER BY liked_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut tracks = Vec::new();
+        for row in rows {
+            if let Ok(track) = serde_json::from_str::<Track>(&row?) {
+                tracks.push(track);
+            }
+        }
+        Ok(tracks)
+    }
+
+    /// Returns the set of liked `video_id`s for O(1) UI heart state lookup.
+    pub fn list_liked_video_ids(&self) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare("SELECT video_id FROM liked_tracks")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut ids = HashSet::new();
+        for row in rows {
+            ids.insert(row?);
+        }
+        Ok(ids)
+    }
+
+    /// Merges remote YouTube Music liked songs into `liked_tracks` without deleting
+    /// tracks already liked locally.
+    pub fn merge_synced_liked_tracks(&self, tracks: &[Track]) -> Result<()> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        let base = unix_now() + tracks.len() as i64;
+        for (idx, track) in tracks.iter().enumerate() {
+            let json = serde_json::to_string(track)?;
+            let ts = base - idx as i64;
+            tx.execute(
+                "INSERT INTO liked_tracks (video_id, payload_json, liked_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(video_id) DO UPDATE SET
+                    payload_json = excluded.payload_json",
+                params![track.video_id, json, ts],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Creates or replaces a local or imported playlist and its ordered track list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_local_playlist(
+        &self,
+        id: &str,
+        name: &str,
+        description: Option<&str>,
+        source: &str,
+        source_id: Option<&str>,
+        thumbnail_url: Option<&str>,
+        tracks: &[Track],
+    ) -> Result<LocalPlaylist> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        let now = unix_now();
+        let resolved_thumb = thumbnail_url
+            .map(ToString::to_string)
+            .or_else(|| tracks.iter().find_map(|t| t.thumbnail_url.clone()));
+
+        tx.execute(
+            "INSERT INTO local_playlists
+                (id, name, description, source, source_id, thumbnail_url, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                source = excluded.source,
+                source_id = excluded.source_id,
+                thumbnail_url = COALESCE(excluded.thumbnail_url, local_playlists.thumbnail_url),
+                updated_at = excluded.updated_at",
+            params![
+                id,
+                name,
+                description,
+                source,
+                source_id,
+                resolved_thumb,
+                now,
+                now
+            ],
+        )?;
+
+        tx.execute(
+            "DELETE FROM local_playlist_tracks WHERE playlist_id = ?1",
+            params![id],
+        )?;
+
+        for (pos, track) in tracks.iter().enumerate() {
+            let json = serde_json::to_string(track)?;
+            tx.execute(
+                "INSERT INTO local_playlist_tracks (playlist_id, position, video_id, payload_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, pos as i64, track.video_id, json],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(LocalPlaylist {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: description.map(ToString::to_string),
+            source: source.to_string(),
+            source_id: source_id.map(ToString::to_string),
+            thumbnail_url: resolved_thumb,
+            track_count: tracks.len(),
+            updated_at: now,
+        })
+    }
+
+    /// Lists all local and Spotify-imported playlists sorted by last update descending.
+    pub fn list_local_playlists(&self) -> Result<Vec<LocalPlaylist>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.name, p.description, p.source, p.source_id, p.thumbnail_url,
+                    COUNT(t.position) AS track_count, p.updated_at
+             FROM local_playlists p
+             LEFT JOIN local_playlist_tracks t ON p.id = t.playlist_id
+             GROUP BY p.id
+             ORDER BY p.updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(LocalPlaylist {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                source: r.get(3)?,
+                source_id: r.get(4)?,
+                thumbnail_url: r.get(5)?,
+                track_count: r.get::<_, i64>(6)?.max(0) as usize,
+                updated_at: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Fetches a local playlist header and its ordered tracks.
+    pub fn get_local_playlist(&self, id: &str) -> Result<Option<LocalPlaylistDetail>> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let header = conn
+            .query_row(
+                "SELECT id, name, description, source, source_id, thumbnail_url, updated_at
+                 FROM local_playlists WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(LocalPlaylist {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        description: r.get(2)?,
+                        source: r.get(3)?,
+                        source_id: r.get(4)?,
+                        thumbnail_url: r.get(5)?,
+                        track_count: 0,
+                        updated_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let Some(mut playlist) = header else {
+            return Ok(None);
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM local_playlist_tracks
+             WHERE playlist_id = ?1 ORDER BY position ASC",
+        )?;
+        let rows = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
+        let mut tracks = Vec::new();
+        for row in rows {
+            if let Ok(t) = serde_json::from_str::<Track>(&row?) {
+                tracks.push(t);
+            }
+        }
+        playlist.track_count = tracks.len();
+        Ok(Some(LocalPlaylistDetail { playlist, tracks }))
+    }
+
+    /// Appends a track to an existing local playlist.
+    pub fn add_track_to_local_playlist(&self, playlist_id: &str, track: &Track) -> Result<()> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        let next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM local_playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        let json = serde_json::to_string(track)?;
+        tx.execute(
+            "INSERT INTO local_playlist_tracks (playlist_id, position, video_id, payload_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![playlist_id, next_pos, track.video_id, json],
+        )?;
+        tx.execute(
+            "UPDATE local_playlists
+             SET thumbnail_url = COALESCE(thumbnail_url, ?2),
+                 updated_at = ?3
+             WHERE id = ?1",
+            params![playlist_id, track.thumbnail_url, unix_now()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes the track at `position` from `playlist_id` and compacts remaining positions.
+    pub fn remove_track_from_local_playlist(
+        &self,
+        playlist_id: &str,
+        position: usize,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM local_playlist_tracks WHERE playlist_id = ?1 AND position = ?2",
+            params![playlist_id, position as i64],
+        )?;
+
+        let remaining: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT video_id, payload_json FROM local_playlist_tracks
+                 WHERE playlist_id = ?1 ORDER BY position ASC",
+            )?;
+            let mapped = stmt.query_map(params![playlist_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        tx.execute(
+            "DELETE FROM local_playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+        )?;
+
+        for (new_pos, (vid, json)) in remaining.into_iter().enumerate() {
+            tx.execute(
+                "INSERT INTO local_playlist_tracks (playlist_id, position, video_id, payload_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![playlist_id, new_pos as i64, vid, json],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE local_playlists SET updated_at = ?2 WHERE id = ?1",
+            params![playlist_id, unix_now()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Deletes a local playlist and all of its track entries.
+    pub fn delete_local_playlist(&self, id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM local_playlist_tracks WHERE playlist_id = ?1",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM local_playlists WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn unix_now() -> i64 {
@@ -411,5 +738,86 @@ mod tests {
         assert!(db.touch_audio_cache("b").unwrap().is_none());
         assert!(db.touch_audio_cache("a").unwrap().is_some());
         assert_eq!(db.total_audio_cache_bytes().unwrap(), 800);
+    }
+
+    fn sample_track(id: &str, title: &str) -> Track {
+        Track {
+            video_id: id.into(),
+            title: title.into(),
+            artists: vec![crate::models::ArtistRef {
+                name: "Artist".into(),
+                browse_id: None,
+            }],
+            album: None,
+            duration_secs: Some(180),
+            thumbnail_url: Some(format!("https://img/{id}.jpg")),
+            is_explicit: false,
+        }
+    }
+
+    #[test]
+    fn liked_tracks_roundtrip_and_merge() {
+        let db = Database::open_in_memory().unwrap();
+        let t1 = sample_track("v1", "Local Like");
+        let t2 = sample_track("v2", "Remote One");
+        let t3 = sample_track("v3", "Remote Two");
+
+        db.set_track_liked(&t1, true).unwrap();
+        assert!(db.list_liked_video_ids().unwrap().contains("v1"));
+
+        db.merge_synced_liked_tracks(&[t2.clone(), t3.clone()])
+            .unwrap();
+        let ids = db.list_liked_video_ids().unwrap();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains("v1"));
+        assert!(ids.contains("v2"));
+        assert!(ids.contains("v3"));
+
+        db.set_track_liked(&t1, false).unwrap();
+        let remaining = db.list_liked_tracks().unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].video_id, "v2");
+        assert_eq!(remaining[1].video_id, "v3");
+    }
+
+    #[test]
+    fn local_playlists_crud_and_remove() {
+        let db = Database::open_in_memory().unwrap();
+        let t1 = sample_track("a1", "One");
+        let t2 = sample_track("a2", "Two");
+        let t3 = sample_track("a3", "Three");
+
+        let pl = db
+            .create_local_playlist(
+                "pl_1",
+                "Late Night",
+                Some("Imported vibe"),
+                "spotify",
+                Some("sp_1"),
+                None,
+                &[t1.clone(), t2.clone()],
+            )
+            .unwrap();
+        assert_eq!(pl.track_count, 2);
+        assert_eq!(pl.thumbnail_url.as_deref(), Some("https://img/a1.jpg"));
+
+        db.add_track_to_local_playlist("pl_1", &t3).unwrap();
+        let detail = db.get_local_playlist("pl_1").unwrap().unwrap();
+        assert_eq!(detail.tracks.len(), 3);
+        assert_eq!(detail.tracks[2].video_id, "a3");
+
+        db.remove_track_from_local_playlist("pl_1", 1).unwrap();
+        let after_remove = db.get_local_playlist("pl_1").unwrap().unwrap();
+        assert_eq!(after_remove.tracks.len(), 2);
+        assert_eq!(after_remove.tracks[0].video_id, "a1");
+        assert_eq!(after_remove.tracks[1].video_id, "a3");
+
+        let list = db.list_local_playlists().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].track_count, 2);
+
+        db.delete_local_playlist("pl_1").unwrap();
+        assert!(db.get_local_playlist("pl_1").unwrap().is_none());
+        assert!(db.list_local_playlists().unwrap().is_empty());
     }
 }

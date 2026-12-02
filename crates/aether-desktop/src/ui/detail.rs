@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use aether_core::CollectionDetail;
 use iced::widget::{button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Color, Element, Length};
@@ -7,11 +9,13 @@ use crate::theme::{self, AetherPalette};
 use crate::thumb_cache::{ThumbCache, ThumbSize};
 use crate::ui::{artwork_box, icon, track_row, Icon};
 
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     detail: Option<&CollectionDetail>,
     loading: bool,
     error: Option<&str>,
     active_video_id: Option<&str>,
+    liked_ids: &HashSet<String>,
     thumbs: &ThumbCache,
     pal: AetherPalette,
 ) -> Element<'a, Message> {
@@ -135,6 +139,7 @@ pub fn view<'a>(
             Some(idx),
             is_playing,
             true,
+            Some(liked_ids.contains(&t.video_id)),
             Message::PlayTrackList {
                 tracks: col.tracks.clone(),
                 start_index: idx,

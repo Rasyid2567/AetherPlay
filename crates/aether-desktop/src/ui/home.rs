@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use aether_core::{HomeSection, ShelfItem, Track};
 use iced::widget::{button, column, container, row, scrollable, space, text, Row};
 use iced::{Alignment, Color, Element, Length};
@@ -7,10 +9,12 @@ use crate::theme::{self, AetherPalette};
 use crate::thumb_cache::{ThumbCache, ThumbSize};
 use crate::ui::{artwork_box, icon, shelf_card, track_row, Icon};
 
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     sections: &[HomeSection],
     recent_tracks: &[Track],
     active_track: Option<&Track>,
+    liked_ids: &HashSet<String>,
     loading: bool,
     error: Option<&str>,
     thumbs: &ThumbCache,
@@ -100,6 +104,7 @@ pub fn view<'a>(
                 body = body.push(quick_picks_grid(
                     &tracks_in_sec,
                     active_vid,
+                    liked_ids,
                     thumbs,
                     pal,
                 ));
@@ -263,6 +268,7 @@ fn build_hero_banner<'a>(
 fn quick_picks_grid<'a>(
     tracks: &[Track],
     active_vid: Option<&str>,
+    liked_ids: &HashSet<String>,
     thumbs: &ThumbCache,
     pal: AetherPalette,
 ) -> Element<'a, Message> {
@@ -279,6 +285,7 @@ fn quick_picks_grid<'a>(
             None,
             is_playing,
             true,
+            Some(liked_ids.contains(&t.video_id)),
             Message::PlayTrackList {
                 tracks: slice.clone(),
                 start_index: idx,

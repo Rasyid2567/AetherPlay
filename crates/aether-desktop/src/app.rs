@@ -7,11 +7,18 @@ use std::time::{Duration, Instant};
 
 use aether_audio::{AudioCacheManager, AudioCommand, AudioEngine, AudioEvent, PlaybackClock};
 use aether_core::{
-    AccentPalette, AppPaths, CollectionDetail, Database, HomeSection, RepeatMode, SearchFilter,
-    SearchResults, Settings, ShelfItem, SponsorSegment, Track,
+    AccentPalette, AppPaths, AuthStore, CollectionDetail, Database, HomeSection, LibraryTab,
+    LocalPlaylist, LocalPlaylistDetail, RepeatMode, SearchFilter, SearchResults, Settings,
+    ShelfItem, SponsorSegment, SpotifyPlaylistSummary, Track, YtmAccountAuth, YtmLibrarySnapshot,
 };
 use aether_lyrics::{LyricsDocument, LyricsService};
-use aether_ytm::{fetch_sponsor_segments, is_ytdlp_available, YtmClient};
+use aether_ytm::{
+    ensure_fresh_spotify_token, fetch_sponsor_segments, fetch_spotify_liked_payload,
+    fetch_spotify_oauth_payload, fetch_spotify_public, fetch_spotify_user_playlists,
+    is_ytdlp_available, parse_spotify_url, parse_ytm_cookie_input, run_spotify_import_job,
+    start_spotify_pkce_login, AuthHeaders, ImportEvent, SpotifyTarget, YtmClient,
+    SPOTIFY_LIKED_ID,
+};
 use futures_core::Stream;
 use iced::gradient::{self, Linear};
 use iced::keyboard::{self, key::Named};
@@ -83,9 +90,24 @@ fn spawn_mpris_stream(data: &SharedReceiver<MprisCommand>) -> impl Stream<Item =
     Mapped(UnboundedRxStream { rx })
 }
 
+fn spawn_import_stream(data: &SharedReceiver<ImportEvent>) -> impl Stream<Item = Message> {
+    struct Mapped(UnboundedRxStream<ImportEvent>);
+    impl Stream for Mapped {
+        type Item = Message;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Pin::new(&mut self.0)
+                .poll_next(cx)
+                .map(|opt| opt.map(Message::ImportEvent))
+        }
+    }
+    let rx = data.rx.lock().ok().and_then(|mut g| g.take());
+    Mapped(UnboundedRxStream { rx })
+}
+
 pub struct AetherApp {
     paths: AppPaths,
     settings: Settings,
+    auth_store: AuthStore,
     db: Arc<Database>,
     ytm: Arc<YtmClient>,
     lyrics_svc: Arc<LyricsService>,
@@ -94,6 +116,8 @@ pub struct AetherApp {
     mpris: MprisController,
     audio_rx: SharedReceiver<AudioEvent>,
     mpris_rx: SharedReceiver<MprisCommand>,
+    import_tx: mpsc::UnboundedSender<ImportEvent>,
+    import_rx: SharedReceiver<ImportEvent>,
 
     // Navigation & layout
     page: Page,
@@ -163,14 +187,43 @@ pub struct AetherApp {
     target_palette: AccentPalette,
     palette_lerping: bool,
     toast: Option<(String, Instant)>,
+
+    // Phase 2: Accounts, Library Sync & Spotify Import
+    ytm_cookie_input: String,
+    ytm_connecting: bool,
+    ytm_auth_error: Option<String>,
+    spotify_client_id_input: String,
+    spotify_connecting: bool,
+    spotify_auth_error: Option<String>,
+    spotify_playlists: Vec<SpotifyPlaylistSummary>,
+    spotify_playlists_loading: bool,
+    library_tab: LibraryTab,
+    library_syncing: bool,
+    library_error: Option<String>,
+    ytm_library: YtmLibrarySnapshot,
+    liked_tracks: Vec<Track>,
+    liked_ids: HashSet<String>,
+    local_playlists: Vec<LocalPlaylist>,
+    active_local_playlist: Option<LocalPlaylistDetail>,
+    show_create_playlist: bool,
+    new_playlist_name: String,
+    show_spotify_import: bool,
+    spotify_url_input: String,
+    import_status: Option<(String, usize, usize, usize)>,
+    exporting_ytm: bool,
 }
 
 impl AetherApp {
     pub fn boot() -> (Self, Task<Message>) {
         let paths = AppPaths::discover().expect("XDG directories unavailable");
         let settings = Settings::load(&paths);
+        let auth_store = AuthStore::load(&paths);
         let db = Arc::new(Database::open(&paths.db_path).expect("SQLite init failed"));
         let ytm = Arc::new(YtmClient::new().expect("HTTP client init failed"));
+        if let Some(ytm_auth) = &auth_store.ytm {
+            ytm.set_auth(AuthHeaders::from_ytm_account(ytm_auth));
+        }
+
         let lyrics_svc = Arc::new(LyricsService::new(Arc::clone(&db), Arc::clone(&ytm)));
         let audio_cache = Arc::new(AudioCacheManager::new(
             paths.audio_cache_dir.clone(),
@@ -180,15 +233,28 @@ impl AetherApp {
         let (audio, audio_ev_rx) =
             AudioEngine::start(settings.volume).expect("libmpv initialization failed");
         let (mpris, mpris_cmd_rx) = MprisController::start();
+        let (import_tx, import_ev_rx) = mpsc::unbounded_channel();
 
         let recent_tracks = db.list_recent_tracks(12).unwrap_or_default();
+        let liked_tracks = db.list_liked_tracks().unwrap_or_default();
+        let liked_ids = db.list_liked_video_ids().unwrap_or_default();
+        let local_playlists = db.list_local_playlists().unwrap_or_default();
         let cached_bytes = audio_cache.total_size_bytes();
         let thumbs = ThumbCache::new(paths.thumb_cache_dir.clone());
         let ytdlp_available = is_ytdlp_available();
 
+        let ytm_signed_in = auth_store.ytm.is_some();
+        let sp_signed_in = auth_store.spotify.is_some();
+        let spotify_client_id_input = auth_store
+            .spotify
+            .as_ref()
+            .map(|s| s.client_id.clone())
+            .unwrap_or_default();
+
         let mut app = Self {
             paths,
             settings,
+            auth_store,
             db,
             ytm,
             lyrics_svc,
@@ -202,6 +268,11 @@ impl AetherApp {
             mpris_rx: SharedReceiver {
                 id: 2,
                 rx: Arc::new(Mutex::new(Some(mpris_cmd_rx))),
+            },
+            import_tx,
+            import_rx: SharedReceiver {
+                id: 3,
+                rx: Arc::new(Mutex::new(Some(import_ev_rx))),
             },
             page: Page::Home,
             history_back: Vec::new(),
@@ -257,9 +328,37 @@ impl AetherApp {
             target_palette: AccentPalette::default(),
             palette_lerping: false,
             toast: None,
+            ytm_cookie_input: String::new(),
+            ytm_connecting: false,
+            ytm_auth_error: None,
+            spotify_client_id_input,
+            spotify_connecting: false,
+            spotify_auth_error: None,
+            spotify_playlists: Vec::new(),
+            spotify_playlists_loading: sp_signed_in,
+            library_tab: LibraryTab::default(),
+            library_syncing: ytm_signed_in,
+            library_error: None,
+            ytm_library: YtmLibrarySnapshot::default(),
+            liked_tracks,
+            liked_ids,
+            local_playlists,
+            active_local_playlist: None,
+            show_create_playlist: false,
+            new_playlist_name: String::new(),
+            show_spotify_import: false,
+            spotify_url_input: String::new(),
+            import_status: None,
+            exporting_ytm: false,
         };
 
         let mut tasks = vec![app.fetch_home_task()];
+        if ytm_signed_in {
+            tasks.push(app.sync_ytm_library_task());
+        }
+        if sp_signed_in {
+            tasks.push(app.refresh_spotify_playlists_task());
+        }
         let recent_urls: Vec<String> = app
             .recent_tracks
             .iter()
@@ -297,6 +396,7 @@ impl AetherApp {
     pub fn subscription(&self) -> Subscription<Message> {
         let audio_sub = Subscription::run_with(self.audio_rx.clone(), spawn_audio_stream);
         let mpris_sub = Subscription::run_with(self.mpris_rx.clone(), spawn_mpris_stream);
+        let import_sub = Subscription::run_with(self.import_rx.clone(), spawn_import_stream);
         let resize_sub = window::resize_events().map(|(_id, size)| Message::WindowResized(size));
         let close_sub = window::close_requests().map(Message::CloseRequested);
 
@@ -347,7 +447,15 @@ impl AetherApp {
             Subscription::none()
         };
 
-        Subscription::batch([audio_sub, mpris_sub, resize_sub, close_sub, key_sub, tick_sub])
+        Subscription::batch([
+            audio_sub,
+            mpris_sub,
+            import_sub,
+            resize_sub,
+            close_sub,
+            key_sub,
+            tick_sub,
+        ])
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -367,14 +475,20 @@ impl AetherApp {
             Message::GoBack => {
                 if let Some(prev) = self.history_back.pop() {
                     self.history_forward.push(self.page.clone());
-                    self.page = prev;
+                    self.page = prev.clone();
+                    if let Page::LocalPlaylist(id) = prev {
+                        return self.load_local_playlist_view(&id);
+                    }
                 }
                 Task::none()
             }
             Message::GoForward => {
                 if let Some(next) = self.history_forward.pop() {
                     self.history_back.push(self.page.clone());
-                    self.page = next;
+                    self.page = next.clone();
+                    if let Page::LocalPlaylist(id) = next {
+                        return self.load_local_playlist_view(&id);
+                    }
                 }
                 Task::none()
             }
@@ -969,6 +1083,482 @@ impl AetherApp {
                 Task::none()
             }
 
+            // Accounts & Auth
+            Message::YtmCookieInputChanged(val) => {
+                self.ytm_cookie_input = val;
+                self.ytm_auth_error = None;
+                Task::none()
+            }
+            Message::ConnectYtmAccount => {
+                let parsed = match parse_ytm_cookie_input(&self.ytm_cookie_input) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.ytm_auth_error = Some(e.to_string());
+                        return Task::none();
+                    }
+                };
+                self.ytm_connecting = true;
+                self.ytm_auth_error = None;
+                Task::perform(
+                    async move {
+                        let probe = YtmClient::new().map_err(|e| e.to_string())?;
+                        let acct = YtmAccountAuth {
+                            cookie: parsed.cookie,
+                            sapisid: parsed.sapisid,
+                            authuser: parsed.authuser,
+                            account_name: None,
+                            account_handle: None,
+                            avatar_url: None,
+                        };
+                        probe.set_auth(AuthHeaders::from_ytm_account(&acct));
+                        let info = probe
+                            .fetch_account_info()
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let full = YtmAccountAuth {
+                            account_name: Some(info.name.clone()),
+                            account_handle: info.handle.clone(),
+                            avatar_url: info.avatar_url.clone(),
+                            ..acct
+                        };
+                        Ok((full, info))
+                    },
+                    Message::YtmAccountConnected,
+                )
+            }
+            Message::YtmAccountConnected(res) => {
+                self.ytm_connecting = false;
+                match res {
+                    Ok((acct, info)) => {
+                        self.ytm.set_auth(AuthHeaders::from_ytm_account(&acct));
+                        self.auth_store.ytm = Some(acct);
+                        self.save_auth_store();
+                        self.ytm_cookie_input.clear();
+                        self.ytm_auth_error = None;
+                        self.show_toast(&format!("Signed in as {}", info.name));
+                        self.home_loading = true;
+                        self.library_syncing = true;
+                        Task::batch([self.fetch_home_task(), self.sync_ytm_library_task()])
+                    }
+                    Err(e) => {
+                        self.ytm_auth_error = Some(e);
+                        Task::none()
+                    }
+                }
+            }
+            Message::DisconnectYtmAccount => {
+                self.auth_store.ytm = None;
+                self.save_auth_store();
+                self.ytm.clear_auth();
+                self.ytm_library = YtmLibrarySnapshot::default();
+                self.library_error = None;
+                self.show_toast("Signed out of YouTube Music");
+                self.home_loading = true;
+                self.fetch_home_task()
+            }
+            Message::SpotifyClientIdChanged(val) => {
+                self.spotify_client_id_input = val;
+                self.spotify_auth_error = None;
+                Task::none()
+            }
+            Message::ConnectSpotifyAccount => {
+                let cid = self.spotify_client_id_input.trim().to_string();
+                if cid.is_empty() {
+                    self.spotify_auth_error =
+                        Some("Enter your Spotify Client ID first.".to_string());
+                    return Task::none();
+                }
+                self.spotify_connecting = true;
+                self.spotify_auth_error = None;
+                let http = self.ytm.http().clone();
+                Task::perform(
+                    async move {
+                        start_spotify_pkce_login(&http, &cid)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::SpotifyAccountConnected,
+                )
+            }
+            Message::SpotifyAccountConnected(res) => {
+                self.spotify_connecting = false;
+                match res {
+                    Ok(sp) => {
+                        let label = sp
+                            .display_name
+                            .clone()
+                            .unwrap_or_else(|| "Spotify".to_string());
+                        self.auth_store.spotify = Some(sp);
+                        self.save_auth_store();
+                        self.spotify_auth_error = None;
+                        self.show_toast(&format!("Connected to {label}"));
+                        self.spotify_playlists_loading = true;
+                        self.refresh_spotify_playlists_task()
+                    }
+                    Err(e) => {
+                        self.spotify_auth_error = Some(e);
+                        Task::none()
+                    }
+                }
+            }
+            Message::DisconnectSpotifyAccount => {
+                self.auth_store.spotify = None;
+                self.save_auth_store();
+                self.spotify_playlists.clear();
+                self.show_toast("Disconnected Spotify");
+                Task::none()
+            }
+            Message::RefreshSpotifyPlaylists => {
+                if self.auth_store.spotify.is_none() {
+                    return Task::none();
+                }
+                self.spotify_playlists_loading = true;
+                self.refresh_spotify_playlists_task()
+            }
+            Message::SpotifyPlaylistsLoaded(res) => {
+                self.spotify_playlists_loading = false;
+                match res {
+                    Ok((refreshed_auth, playlists)) => {
+                        if let Some(auth) = refreshed_auth {
+                            self.auth_store.spotify = Some(auth);
+                            self.save_auth_store();
+                        }
+                        self.spotify_playlists = playlists;
+                    }
+                    Err(e) => {
+                        self.show_toast(&format!("Spotify refresh failed: {e}"));
+                    }
+                }
+                Task::none()
+            }
+
+            // Library, Likes & Playlists
+            Message::LibraryTabSelected(tab) => {
+                self.library_tab = tab;
+                Task::none()
+            }
+            Message::SyncYtmLibrary => {
+                if !self.ytm.is_authenticated() {
+                    return Task::none();
+                }
+                self.library_syncing = true;
+                self.library_error = None;
+                self.sync_ytm_library_task()
+            }
+            Message::YtmLibraryLoaded(res) => {
+                self.library_syncing = false;
+                match res {
+                    Ok(snap) => {
+                        let _ = self.db.merge_synced_liked_tracks(&snap.liked_songs);
+                        self.liked_tracks = self.db.list_liked_tracks().unwrap_or_default();
+                        self.liked_ids = self.db.list_liked_video_ids().unwrap_or_default();
+
+                        let mut urls: Vec<String> = snap
+                            .playlists
+                            .iter()
+                            .chain(snap.albums.iter())
+                            .chain(snap.artists.iter())
+                            .filter_map(shelf_thumb_url)
+                            .take(16)
+                            .collect();
+                        urls.extend(
+                            snap.liked_songs
+                                .iter()
+                                .filter_map(|t| t.thumbnail_url.clone())
+                                .take(8),
+                        );
+                        self.ytm_library = snap;
+                        self.library_error = None;
+                        self.enqueue_thumbs(urls, ThumbSize::Small256)
+                    }
+                    Err(e) => {
+                        self.library_error = Some(e);
+                        Task::none()
+                    }
+                }
+            }
+            Message::ToggleLikeTrack(track) => {
+                let now_liked = !self.liked_ids.contains(&track.video_id);
+                if let Err(err) = self.db.set_track_liked(&track, now_liked) {
+                    self.show_toast(&format!("Failed updating like: {err}"));
+                    return Task::none();
+                }
+                self.liked_tracks = self.db.list_liked_tracks().unwrap_or_default();
+                self.liked_ids = self.db.list_liked_video_ids().unwrap_or_default();
+                self.show_toast(if now_liked {
+                    "Added to Liked Songs"
+                } else {
+                    "Removed from Liked Songs"
+                });
+
+                if self.ytm.is_authenticated() {
+                    let ytm = Arc::clone(&self.ytm);
+                    let vid = track.video_id;
+                    return Task::perform(
+                        async move {
+                            ytm.set_like_status(&vid, now_liked)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::LikeSyncCompleted,
+                    );
+                }
+                Task::none()
+            }
+            Message::LikeSyncCompleted(res) => {
+                if let Err(e) = res {
+                    tracing::warn!("YouTube Music like sync failed: {e}");
+                }
+                Task::none()
+            }
+            Message::ToggleCreatePlaylistPanel => {
+                self.show_create_playlist = !self.show_create_playlist;
+                if self.show_create_playlist {
+                    self.show_spotify_import = false;
+                }
+                Task::none()
+            }
+            Message::NewPlaylistNameInput(name) => {
+                self.new_playlist_name = name;
+                Task::none()
+            }
+            Message::CreateLocalPlaylist => {
+                let name = self.new_playlist_name.trim().to_string();
+                if name.is_empty() {
+                    return Task::none();
+                }
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let id = format!("local_{nanos}");
+                match self.db.create_local_playlist(
+                    &id,
+                    &name,
+                    Some("Created in AetherPlay"),
+                    "local",
+                    None,
+                    None,
+                    &[],
+                ) {
+                    Ok(_) => {
+                        self.local_playlists = self.db.list_local_playlists().unwrap_or_default();
+                        self.new_playlist_name.clear();
+                        self.show_create_playlist = false;
+                        self.show_toast(&format!("Created playlist '{name}'"));
+                        self.open_local_playlist_page(&id)
+                    }
+                    Err(e) => {
+                        self.show_toast(&format!("Failed creating playlist: {e}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::OpenLocalPlaylist(id) => self.open_local_playlist_page(&id),
+            Message::RemoveTrackFromLocalPlaylist {
+                playlist_id,
+                position,
+            } => {
+                let _ = self
+                    .db
+                    .remove_track_from_local_playlist(&playlist_id, position);
+                self.local_playlists = self.db.list_local_playlists().unwrap_or_default();
+                self.load_local_playlist_view(&playlist_id)
+            }
+            Message::DeleteLocalPlaylist(id) => {
+                let _ = self.db.delete_local_playlist(&id);
+                self.local_playlists = self.db.list_local_playlists().unwrap_or_default();
+                self.active_local_playlist = None;
+                self.show_toast("Playlist deleted");
+                self.update(Message::Navigate(Page::Library))
+            }
+            Message::ExportLocalPlaylistToYtm(id) => {
+                if !self.ytm.is_authenticated() {
+                    self.show_toast("Connect YouTube Music in Settings first");
+                    return Task::none();
+                }
+                let Some(detail) = self.db.get_local_playlist(&id).ok().flatten() else {
+                    self.show_toast("Playlist not found");
+                    return Task::none();
+                };
+                let vids: Vec<String> = detail
+                    .tracks
+                    .into_iter()
+                    .map(|t| t.video_id)
+                    .take(150)
+                    .collect();
+                if vids.is_empty() {
+                    self.show_toast("Playlist has no tracks to save");
+                    return Task::none();
+                }
+                self.exporting_ytm = true;
+                let ytm = Arc::clone(&self.ytm);
+                let title = detail.playlist.name;
+                let desc = detail
+                    .playlist
+                    .description
+                    .unwrap_or_else(|| "Exported from AetherPlay".to_string());
+                Task::perform(
+                    async move {
+                        ytm.create_ytm_playlist(&title, &desc, &vids)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::YtmPlaylistExported,
+                )
+            }
+            Message::YtmPlaylistExported(res) => {
+                self.exporting_ytm = false;
+                match res {
+                    Ok(_) => {
+                        self.show_toast("Saved playlist to YouTube Music");
+                        self.library_syncing = true;
+                        self.sync_ytm_library_task()
+                    }
+                    Err(e) => {
+                        self.show_toast(&format!("YTM export failed: {e}"));
+                        Task::none()
+                    }
+                }
+            }
+
+            // Spotify Import
+            Message::ToggleSpotifyImportPanel => {
+                self.show_spotify_import = !self.show_spotify_import;
+                if self.show_spotify_import {
+                    self.show_create_playlist = false;
+                }
+                Task::none()
+            }
+            Message::SpotifyUrlInputChanged(url) => {
+                self.spotify_url_input = url;
+                Task::none()
+            }
+            Message::StartSpotifyUrlImport => {
+                let Some(target) = parse_spotify_url(&self.spotify_url_input) else {
+                    self.show_toast("Paste a valid open.spotify.com playlist, album, or track URL");
+                    return Task::none();
+                };
+                if self.import_status.is_some() {
+                    self.show_toast("An import is already in progress");
+                    return Task::none();
+                }
+                self.import_status = Some(("Fetching Spotify tracks...".into(), 0, 1, 0));
+                let ytm = Arc::clone(&self.ytm);
+                let sp_auth = self.auth_store.spotify.clone();
+                let tx = self.import_tx.clone();
+                tokio::spawn(async move {
+                    let http = ytm.http().clone();
+                    let payload_res = if let Some(auth) = sp_auth {
+                        match ensure_fresh_spotify_token(&http, &auth).await {
+                            Ok(fresh) => match fetch_spotify_oauth_payload(&http, &fresh.access_token, &target).await {
+                                Ok(p) => Ok(p),
+                                Err(_) => fetch_spotify_public(&http, &target).await,
+                            },
+                            Err(_) => fetch_spotify_public(&http, &target).await,
+                        }
+                    } else {
+                        fetch_spotify_public(&http, &target).await
+                    };
+
+                    match payload_res {
+                        Ok(payload) => run_spotify_import_job(ytm, payload, tx).await,
+                        Err(e) => {
+                            let _ = tx.send(ImportEvent::Failed(e.to_string()));
+                        }
+                    }
+                });
+                Task::none()
+            }
+            Message::StartSpotifyOauthPlaylistImport { id, name } => {
+                let Some(auth) = self.auth_store.spotify.clone() else {
+                    self.show_toast("Connect Spotify in Settings first");
+                    return Task::none();
+                };
+                if self.import_status.is_some() {
+                    self.show_toast("An import is already in progress");
+                    return Task::none();
+                }
+                self.import_status = Some((name, 0, 1, 0));
+                let ytm = Arc::clone(&self.ytm);
+                let tx = self.import_tx.clone();
+                tokio::spawn(async move {
+                    let http = ytm.http().clone();
+                    let payload_res = match ensure_fresh_spotify_token(&http, &auth).await {
+                        Ok(fresh) => {
+                            if id == SPOTIFY_LIKED_ID {
+                                fetch_spotify_liked_payload(&http, &fresh.access_token).await
+                            } else {
+                                fetch_spotify_oauth_payload(
+                                    &http,
+                                    &fresh.access_token,
+                                    &SpotifyTarget::Playlist(id),
+                                )
+                                .await
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match payload_res {
+                        Ok(payload) => run_spotify_import_job(ytm, payload, tx).await,
+                        Err(e) => {
+                            let _ = tx.send(ImportEvent::Failed(e.to_string()));
+                        }
+                    }
+                });
+                Task::none()
+            }
+            Message::ImportEvent(ev) => match ev {
+                ImportEvent::Started {
+                    playlist_name,
+                    total,
+                } => {
+                    self.import_status = Some((playlist_name, 0, total, 0));
+                    Task::none()
+                }
+                ImportEvent::Progress {
+                    playlist_name,
+                    done,
+                    total,
+                    matched,
+                } => {
+                    self.import_status = Some((playlist_name, done, total, matched));
+                    Task::none()
+                }
+                ImportEvent::Finished {
+                    playlist_name,
+                    description,
+                    source_id,
+                    thumbnail_url,
+                    matched_tracks,
+                    total,
+                } => {
+                    self.import_status = None;
+                    let local_id = format!("spotify_{source_id}");
+                    let count = matched_tracks.len();
+                    let _ = self.db.create_local_playlist(
+                        &local_id,
+                        &playlist_name,
+                        description.as_deref(),
+                        "spotify",
+                        Some(&source_id),
+                        thumbnail_url.as_deref(),
+                        &matched_tracks,
+                    );
+                    self.local_playlists = self.db.list_local_playlists().unwrap_or_default();
+                    self.spotify_url_input.clear();
+                    self.show_toast(&format!(
+                        "Imported '{playlist_name}' ({count}/{total} tracks matched)"
+                    ));
+                    self.open_local_playlist_page(&local_id)
+                }
+                ImportEvent::Failed(err) => {
+                    self.import_status = None;
+                    self.show_toast(&err);
+                    Task::none()
+                }
+            },
+
             // Window / Keyboard / MPRIS
             Message::WindowResized(size) => {
                 self.window_size = size;
@@ -997,6 +1587,9 @@ impl AetherApp {
         let pal = self.palette();
         let active_track = self.active_track();
         let active_vid = active_track.map(|t| t.video_id.as_str());
+        let active_liked = active_vid
+            .map(|vid| self.liked_ids.contains(vid))
+            .unwrap_or(false);
         let pos_secs = self.seeking_preview.unwrap_or_else(|| self.clock.current_secs());
         let pos_ms = (pos_secs * 1000.0).round() as u64;
         let dur_secs = if self.clock.duration_secs > 0.0 {
@@ -1029,6 +1622,8 @@ impl AetherApp {
 
             if active_track.is_some() {
                 let docked_bar = container(ui::player_bar::fullscreen_view(
+                    active_track,
+                    active_liked,
                     self.clock.is_playing,
                     pos_secs,
                     dur_secs,
@@ -1054,6 +1649,7 @@ impl AetherApp {
                     &self.home_sections,
                     &self.recent_tracks,
                     active_track,
+                    &self.liked_ids,
                     self.home_loading,
                     self.home_error.as_deref(),
                     &self.thumbs,
@@ -1066,7 +1662,30 @@ impl AetherApp {
                     self.search_loading,
                     self.search_error.as_deref(),
                     active_vid,
+                    &self.liked_ids,
                     self.search_input_id.clone(),
+                    &self.thumbs,
+                    pal,
+                ),
+                Page::Library => ui::library::view(
+                    self.library_tab,
+                    self.auth_store.ytm.is_some(),
+                    self.library_syncing,
+                    self.library_error.as_deref(),
+                    &self.ytm_library,
+                    &self.liked_tracks,
+                    &self.liked_ids,
+                    &self.recent_tracks,
+                    &self.local_playlists,
+                    active_vid,
+                    self.show_create_playlist,
+                    &self.new_playlist_name,
+                    self.show_spotify_import,
+                    &self.spotify_url_input,
+                    self.auth_store.spotify.is_some(),
+                    &self.spotify_playlists,
+                    self.spotify_playlists_loading,
+                    self.import_status.as_ref(),
                     &self.thumbs,
                     pal,
                 ),
@@ -1075,6 +1694,16 @@ impl AetherApp {
                     self.collection_loading,
                     self.collection_error.as_deref(),
                     active_vid,
+                    &self.liked_ids,
+                    &self.thumbs,
+                    pal,
+                ),
+                Page::LocalPlaylist(_) => ui::library::local_playlist_view(
+                    self.active_local_playlist.as_ref(),
+                    self.auth_store.ytm.is_some(),
+                    self.exporting_ytm,
+                    active_vid,
+                    &self.liked_ids,
                     &self.thumbs,
                     pal,
                 ),
@@ -1098,6 +1727,15 @@ impl AetherApp {
                     &self.settings,
                     self.cached_bytes,
                     self.ytdlp_available,
+                    self.auth_store.ytm.as_ref(),
+                    &self.ytm_cookie_input,
+                    self.ytm_connecting,
+                    self.ytm_auth_error.as_deref(),
+                    self.auth_store.spotify.as_ref(),
+                    &self.spotify_client_id_input,
+                    self.spotify_connecting,
+                    self.spotify_auth_error.as_deref(),
+                    self.library_syncing,
                     pal,
                 ),
             };
@@ -1138,12 +1776,19 @@ impl AetherApp {
             .width(Length::Fill)
             .height(Length::Fill);
 
+            let ytm_account_name = self
+                .auth_store
+                .ytm
+                .as_ref()
+                .and_then(|a| a.account_name.as_deref());
+
             let main_area = row![
                 ui::sidebar::view(
                     &self.page,
                     self.sidebar_collapsed(),
                     self.queue.len(),
                     self.cached_bytes as f64 / (1024.0 * 1024.0),
+                    ytm_account_name,
                     pal,
                 ),
                 right_area,
@@ -1161,6 +1806,7 @@ impl AetherApp {
                         &self.thumbs,
                         self.clock.is_playing,
                         self.clock.is_buffering,
+                        active_liked,
                         pos_secs,
                         dur_secs,
                         self.settings.volume,
@@ -1248,6 +1894,74 @@ impl AetherApp {
         if let Err(err) = self.settings.save(&self.paths) {
             tracing::warn!("Failed saving settings: {err}");
         }
+    }
+
+    fn save_auth_store(&self) {
+        if let Err(err) = self.auth_store.save(&self.paths) {
+            tracing::warn!("Failed saving auth.json: {err}");
+        }
+    }
+
+    fn sync_ytm_library_task(&self) -> Task<Message> {
+        let ytm = Arc::clone(&self.ytm);
+        Task::perform(
+            async move { ytm.fetch_library_snapshot().await.map_err(|e| e.to_string()) },
+            Message::YtmLibraryLoaded,
+        )
+    }
+
+    fn refresh_spotify_playlists_task(&self) -> Task<Message> {
+        let Some(auth) = self.auth_store.spotify.clone() else {
+            return Task::none();
+        };
+        let http = self.ytm.http().clone();
+        Task::perform(
+            async move {
+                let fresh = ensure_fresh_spotify_token(&http, &auth)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let changed = fresh.access_token != auth.access_token;
+                let list = fetch_spotify_user_playlists(&http, &fresh.access_token)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok((changed.then_some(fresh), list))
+            },
+            Message::SpotifyPlaylistsLoaded,
+        )
+    }
+
+    fn open_local_playlist_page(&mut self, id: &str) -> Task<Message> {
+        self.lyrics_fullscreen = false;
+        let target_page = Page::LocalPlaylist(id.to_string());
+        if self.page != target_page {
+            self.history_back.push(self.page.clone());
+            self.history_forward.clear();
+            self.page = target_page;
+        }
+        self.load_local_playlist_view(id)
+    }
+
+    fn load_local_playlist_view(&mut self, id: &str) -> Task<Message> {
+        self.active_local_playlist = self.db.get_local_playlist(id).ok().flatten();
+        let (cover_url, track_urls) = {
+            let Some(detail) = &self.active_local_playlist else {
+                return Task::none();
+            };
+            let cover = detail.playlist.thumbnail_url.clone();
+            let tracks: Vec<String> = detail
+                .tracks
+                .iter()
+                .take(20)
+                .filter_map(|t| t.thumbnail_url.clone())
+                .collect();
+            (cover, tracks)
+        };
+        let mut tasks = Vec::new();
+        if let Some(u) = cover_url {
+            tasks.push(self.enqueue_thumbs(vec![u], ThumbSize::Large600));
+        }
+        tasks.push(self.enqueue_thumbs(track_urls, ThumbSize::Small256));
+        Task::batch(tasks)
     }
 
     fn show_toast(&mut self, msg: &str) {

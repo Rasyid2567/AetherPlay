@@ -64,6 +64,7 @@ pub fn view<'a>(
                 None,
                 highlighted,
                 true,
+                None,
                 Message::PlayTrackList {
                     tracks: results.tracks.clone(),
                     start_index: idx,

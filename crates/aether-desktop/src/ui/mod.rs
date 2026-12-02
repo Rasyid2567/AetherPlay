@@ -2,6 +2,7 @@ pub mod apple_lyrics_widget;
 pub mod detail;
 pub mod glyph_sprites;
 pub mod home;
+pub mod library;
 pub mod lyrics_shader;
 pub mod lyrics_view;
 pub mod player_bar;
@@ -25,6 +26,7 @@ use crate::thumb_cache::{ThumbCache, ThumbSize};
 pub enum Icon {
     Home,
     Search,
+    Library,
     Lyrics,
     Settings,
     Queue,
@@ -49,6 +51,12 @@ pub enum Icon {
     Maximize,
     Disc,
     Sparkle,
+    Heart,
+    HeartFilled,
+    User,
+    Import,
+    Sync,
+    Check,
     Logo,
 }
 
@@ -57,6 +65,7 @@ impl Icon {
         match self {
             Self::Home => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>"#,
             Self::Search => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>"#,
+            Self::Library => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M12 6v7l3-1.5"/></svg>"#,
             Self::Lyrics => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h12M4 12h16M4 17h10"/></svg>"#,
             Self::Settings => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"#,
             Self::Queue => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h10M4 18h10M17 14l4 2.5-4 2.5z"/></svg>"#,
@@ -81,6 +90,12 @@ impl Icon {
             Self::Maximize => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>"#,
             Self::Disc => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg>"#,
             Self::Sparkle => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/></svg>"#,
+            Self::Heart => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 12.57 12 20l-7.5-7.43A5 5 0 1 1 12 6.01a5 5 0 1 1 7.5 6.56z"/></svg>"#,
+            Self::HeartFilled => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 20.6 4.1 13A5.5 5.5 0 0 1 12 5.3 5.5 5.5 0 0 1 19.9 13z"/></svg>"#,
+            Self::User => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>"#,
+            Self::Import => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>"#,
+            Self::Sync => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>"#,
+            Self::Check => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"#,
             Self::Logo => include_bytes!("../../../../assets/aetherplay-mark.svg"),
         }
     }
@@ -170,12 +185,14 @@ fn thumbs_peek(thumbs: &ThumbCache, url: &str, size: ThumbSize) -> Option<image:
     thumbs.peek(url, size).cloned()
 }
 
-/// Shared Liner-style track row used by Home Quick Picks, Search, Collection Detail, and Quick Search.
+/// Shared Liner-style track row used by Home Quick Picks, Search, Library, and Collection Detail.
+#[allow(clippy::too_many_arguments)]
 pub fn track_row<'a>(
     track: &Track,
     index: Option<usize>,
     is_playing: bool,
     show_enqueue: bool,
+    is_liked: Option<bool>,
     on_press: Message,
     thumbs: &ThumbCache,
     pal: AetherPalette,
@@ -248,17 +265,29 @@ pub fn track_row<'a>(
     .style(theme::row_button(pal, is_playing))
     .on_press(on_press);
 
-    if show_enqueue {
-        row![
-            main_btn,
-            button(icon(Icon::Plus, 15.0, pal.text_secondary))
-                .padding([9, 9])
+    if is_liked.is_some() || show_enqueue {
+        let mut r = row![main_btn].spacing(4).align_y(Alignment::Center);
+        if let Some(liked) = is_liked {
+            r = r.push(
+                button(icon(
+                    if liked { Icon::HeartFilled } else { Icon::Heart },
+                    14.5,
+                    if liked { pal.accent } else { pal.text_muted },
+                ))
+                .padding([9, 8])
                 .style(theme::subtle_button(pal))
-                .on_press(Message::EnqueueTrack(track.clone())),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center)
-        .into()
+                .on_press(Message::ToggleLikeTrack(track.clone())),
+            );
+        }
+        if show_enqueue {
+            r = r.push(
+                button(icon(Icon::Plus, 15.0, pal.text_secondary))
+                    .padding([9, 9])
+                    .style(theme::subtle_button(pal))
+                    .on_press(Message::EnqueueTrack(track.clone())),
+            );
+        }
+        r.into()
     } else {
         main_btn.into()
     }

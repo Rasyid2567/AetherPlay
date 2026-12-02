@@ -236,3 +236,101 @@ impl Default for AccentPalette {
         }
     }
 }
+
+/// Active tab within the Library page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibraryTab {
+    #[default]
+    Playlists,
+    Liked,
+    Albums,
+    Artists,
+    History,
+}
+
+impl LibraryTab {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Playlists => "Playlists",
+            Self::Liked => "Liked Songs",
+            Self::Albums => "Albums",
+            Self::Artists => "Artists",
+            Self::History => "History",
+        }
+    }
+
+    pub const ALL: [Self; 5] = [
+        Self::Playlists,
+        Self::Liked,
+        Self::Albums,
+        Self::Artists,
+        Self::History,
+    ];
+}
+
+/// Locally stored or Spotify-imported playlist summary stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPlaylist {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub source: String,
+    pub source_id: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub track_count: usize,
+    pub updated_at: i64,
+}
+
+/// Full local/imported playlist detail including ordered matched tracks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPlaylistDetail {
+    pub playlist: LocalPlaylist,
+    pub tracks: Vec<Track>,
+}
+
+/// Verified YouTube Music account profile metadata from `account/account_menu`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YtmAccountInfo {
+    pub name: String,
+    pub handle: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+/// Snapshot of the signed-in user's synced YouTube Music library.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YtmLibrarySnapshot {
+    pub playlists: Vec<ShelfItem>,
+    pub liked_songs: Vec<Track>,
+    pub albums: Vec<ShelfItem>,
+    pub artists: Vec<ShelfItem>,
+    pub history: Vec<Track>,
+}
+
+/// Spotify playlist metadata returned from Web API `/v1/me/playlists`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotifyPlaylistSummary {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub track_count: usize,
+    pub thumbnail_url: Option<String>,
+}
+
+/// Track seed extracted from Spotify playlist/album/track before matching on YTM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotifyTrackSeed {
+    pub title: String,
+    pub artists: Vec<String>,
+    pub duration_ms: Option<u64>,
+    pub thumbnail_url: Option<String>,
+}
+
+impl SpotifyTrackSeed {
+    pub fn primary_artist(&self) -> &str {
+        self.artists.first().map(String::as_str).unwrap_or("")
+    }
+
+    pub fn duration_secs(&self) -> Option<u64> {
+        self.duration_ms.map(|ms| (ms + 500) / 1000)
+    }
+}

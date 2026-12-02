@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use aether_core::{SearchFilter, SearchResults};
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input, Id, Row};
 use iced::{Alignment, Element, Length};
@@ -15,6 +17,7 @@ pub fn view<'a>(
     loading: bool,
     error: Option<&str>,
     active_video_id: Option<&str>,
+    liked_ids: &HashSet<String>,
     input_id: Id,
     thumbs: &ThumbCache,
     pal: AetherPalette,
@@ -88,6 +91,7 @@ pub fn view<'a>(
                 None,
                 is_playing,
                 true,
+                Some(liked_ids.contains(&track.video_id)),
                 Message::PlayTrackList {
                     tracks: results.tracks.clone(),
                     start_index: idx,

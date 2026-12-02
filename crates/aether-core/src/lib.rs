@@ -1,13 +1,16 @@
+pub mod auth;
 pub mod config;
 pub mod db;
 pub mod models;
 pub mod palette;
 
+pub use auth::{AuthStore, SpotifyAuth, YtmAccountAuth};
 pub use config::{AppPaths, Settings};
 pub use db::{AudioCacheEntry, CachedLyrics, Database};
 pub use models::{
     format_duration, AccentPalette, AlbumRef, ArtistRef, AudioQuality, CollectionDetail,
-    CollectionKind, HomeSection, RepeatMode, SearchFilter, SearchResults, ShelfItem,
-    SponsorSegment, Track,
+    CollectionKind, HomeSection, LibraryTab, LocalPlaylist, LocalPlaylistDetail, RepeatMode,
+    SearchFilter, SearchResults, ShelfItem, SponsorSegment, SpotifyPlaylistSummary,
+    SpotifyTrackSeed, Track, YtmAccountInfo, YtmLibrarySnapshot,
 };
 pub use palette::extract_palette_from_bytes;

@@ -467,6 +467,97 @@ fn push_shelf_item_to_search(out: &mut SearchResults, item: ShelfItem) {
     }
 }
 
+fn push_unique_shelf_item(out: &mut Vec<ShelfItem>, seen: &mut std::collections::HashSet<String>, item: ShelfItem) {
+    let key = match &item {
+        ShelfItem::Track(t) => format!("t:{}", t.video_id),
+        ShelfItem::Album { browse_id, .. } => format!("b:{browse_id}"),
+        ShelfItem::Playlist { browse_id, title, .. } => {
+            if browse_id.trim().is_empty()
+                || title.eq_ignore_ascii_case("New playlist")
+            {
+                return;
+            }
+            format!("b:{browse_id}")
+        }
+        ShelfItem::Artist { browse_id, .. } => format!("b:{browse_id}"),
+    };
+    if seen.insert(key) {
+        out.push(item);
+    }
+}
+
+fn collect_grid_or_shelf_entries(
+    node: &Value,
+    out: &mut Vec<ShelfItem>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    if let Some(items) = node.pointer("/gridRenderer/items").and_then(Value::as_array) {
+        for it in items {
+            let parsed = if it.get("musicTwoRowItemRenderer").is_some() {
+                parse_two_row_item(it)
+            } else {
+                parse_responsive_list_item(it, None)
+            };
+            if let Some(p) = parsed {
+                push_unique_shelf_item(out, seen, p);
+            }
+        }
+    }
+    if let Some(contents) = node
+        .pointer("/musicShelfRenderer/contents")
+        .or_else(|| node.pointer("/musicPlaylistShelfRenderer/contents"))
+        .and_then(Value::as_array)
+    {
+        for it in contents {
+            if let Some(p) = parse_responsive_list_item(it, None) {
+                push_unique_shelf_item(out, seen, p);
+            }
+        }
+    }
+    if let Some(contents) = node
+        .pointer("/musicCarouselShelfRenderer/contents")
+        .and_then(Value::as_array)
+    {
+        for it in contents {
+            let parsed = if it.get("musicTwoRowItemRenderer").is_some() {
+                parse_two_row_item(it)
+            } else {
+                parse_responsive_list_item(it, None)
+            };
+            if let Some(p) = parsed {
+                push_unique_shelf_item(out, seen, p);
+            }
+        }
+    }
+    if let Some(sec_items) = node
+        .pointer("/itemSectionRenderer/contents")
+        .and_then(Value::as_array)
+    {
+        for sub in sec_items {
+            collect_grid_or_shelf_entries(sub, out, seen);
+        }
+    }
+}
+
+/// Parses YTM Library `/browse` responses (playlists, albums, artists, history) across grid & shelf renderers.
+pub fn parse_library_items(root: &Value) -> Vec<ShelfItem> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    let sections = root
+        .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .or_else(|| root.pointer("/contents/sectionListRenderer/contents"))
+        .or_else(|| root.pointer("/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents"))
+        .and_then(Value::as_array);
+
+    if let Some(arr) = sections {
+        for sec in arr {
+            collect_grid_or_shelf_entries(sec, &mut out, &mut seen);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,6 +657,87 @@ mod tests {
                 assert!(t.thumbnail_url.as_deref().unwrap().contains("w544-h544"));
             }
             other => panic!("unexpected shelf item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_library_grid_and_shelf_items() {
+        let lib_json = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "itemSectionRenderer": {
+                                                "contents": [{
+                                                    "gridRenderer": {
+                                                        "items": [
+                                                            {
+                                                                "musicTwoRowItemRenderer": {
+                                                                    "title": { "runs": [{ "text": "New playlist" }] },
+                                                                    "subtitle": { "runs": [{ "text": "Create" }] },
+                                                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "" } }
+                                                                }
+                                                            },
+                                                            {
+                                                                "musicTwoRowItemRenderer": {
+                                                                    "title": { "runs": [{ "text": "Midnight Synth" }] },
+                                                                    "subtitle": { "runs": [{ "text": "Playlist · 42 songs" }] },
+                                                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL123" } }
+                                                                }
+                                                            }
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicShelfRenderer": {
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "overlay": {
+                                                            "musicItemThumbnailOverlayRenderer": {
+                                                                "content": {
+                                                                    "musicPlayButtonRenderer": {
+                                                                        "playNavigationEndpoint": {
+                                                                            "watchEndpoint": { "videoId": "vid_hist_1" }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Resonance" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "HOME" }, { "text": "3:32" }] } } }
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let items = parse_library_items(&lib_json);
+        assert_eq!(items.len(), 2);
+        match &items[0] {
+            ShelfItem::Playlist { browse_id, title, .. } => {
+                assert_eq!(browse_id, "VLPL123");
+                assert_eq!(title, "Midnight Synth");
+            }
+            other => panic!("expected playlist, got {other:?}"),
+        }
+        match &items[1] {
+            ShelfItem::Track(t) => assert_eq!(t.video_id, "vid_hist_1"),
+            other => panic!("expected track, got {other:?}"),
         }
     }
 }
