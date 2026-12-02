@@ -106,13 +106,13 @@ pub fn view<'a>(
         button(
             container(icon(
                 if is_playing { Icon::Pause } else { Icon::Play },
-                18.0,
+                15.5,
                 Color::from_rgb8(0x08, 0x08, 0x0B)
             ))
-            .width(Length::Fixed(38.0))
-            .height(Length::Fixed(38.0))
-            .center_x(Length::Fixed(38.0))
-            .center_y(Length::Fixed(38.0))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(34.0))
+            .center_x(Length::Fixed(34.0))
+            .center_y(Length::Fixed(34.0))
         )
         .padding(0)
         .style(theme::white_circle_button())
@@ -163,7 +163,7 @@ pub fn view<'a>(
     .width(Length::Fill);
 
     let center = column![transport, progress_row]
-        .spacing(5)
+        .spacing(6)
         .align_x(Alignment::Center)
         .width(Length::FillPortion(4));
 
@@ -307,13 +307,13 @@ pub fn fullscreen_view<'a>(
         button(
             container(icon(
                 if is_playing { Icon::Pause } else { Icon::Play },
-                19.0,
+                18.0,
                 Color::from_rgb8(0x08, 0x08, 0x0B),
             ))
-            .width(Length::Fixed(44.0))
-            .height(Length::Fixed(44.0))
-            .center_x(Length::Fixed(44.0))
-            .center_y(Length::Fixed(44.0)),
+            .width(Length::Fixed(42.0))
+            .height(Length::Fixed(42.0))
+            .center_x(Length::Fixed(42.0))
+            .center_y(Length::Fixed(42.0)),
         )
         .padding(0)
         .style(theme::white_circle_button())

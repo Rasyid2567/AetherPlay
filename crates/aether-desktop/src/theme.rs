@@ -397,11 +397,6 @@ pub fn white_circle_button() -> impl Fn(&Theme, button::Status) -> button::Style
                 radius: 999.0.into(),
                 ..Default::default()
             },
-            shadow: Shadow {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
-                offset: Vector::new(0.0, 4.0),
-                blur_radius: 14.0,
-            },
             ..Default::default()
         }
     }
