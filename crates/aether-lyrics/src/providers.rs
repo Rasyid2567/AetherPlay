@@ -261,6 +261,65 @@ impl LyricsService {
         }
         get_fallback
     }
+
+    /// Runs the 2-stage auto-alignment pipeline for synced lyrics:
+    /// 1) YouTube Music `video_id`-locked timed reference anchor,
+    /// 2) `ffmpeg` center-channel vocal DSP energy + onset cross-correlation.
+    pub async fn auto_align_lyrics(
+        &self,
+        video_id: &str,
+        doc: &LyricsDocument,
+        audio_source: Option<&crate::sync::AudioSyncSource>,
+        manual_trigger: bool,
+    ) -> crate::sync::AutoSyncResult {
+        use crate::sync::{
+            align_lyrics_to_envelope, align_with_ytm_reference, extract_vocal_envelope_ffmpeg,
+            AutoSyncOrigin, AutoSyncResult,
+        };
+
+        if doc.sync_level == SyncLevel::Plain || doc.lines.len() < 3 {
+            return AutoSyncResult {
+                offset_ms: 0,
+                origin: AutoSyncOrigin::AlreadyAligned,
+                confidence: 0.0,
+            };
+        }
+
+        // Stage 1: YTM reference anchor (fast, zero audio decode) unless lyrics came from YTM itself.
+        if doc.provider != "YouTube Music" {
+            if let Ok(Some(YtmRawLyrics::Timed(ytm_lines))) =
+                self.ytm.fetch_ytm_lyrics(video_id).await
+            {
+                if let Some(res) = align_with_ytm_reference(doc, &ytm_lines) {
+                    if res.origin == AutoSyncOrigin::YtmReference
+                        || !manual_trigger
+                        || audio_source.is_none()
+                    {
+                        return res;
+                    }
+                }
+            }
+        }
+
+        // Stage 2: Vocal-band DSP cross-correlation via ffmpeg bandpass + Mid-Side suppression.
+        if let Some(src) = audio_source {
+            match extract_vocal_envelope_ffmpeg(src).await {
+                Ok(env) => {
+                    let max_lag_ms = if manual_trigger { 10_000 } else { 6_000 };
+                    return align_lyrics_to_envelope(doc, &env, 50, max_lag_ms, manual_trigger);
+                }
+                Err(err) => {
+                    tracing::debug!("Vocal DSP auto-sync skipped for {video_id}: {err}");
+                }
+            }
+        }
+
+        AutoSyncResult {
+            offset_ms: 0,
+            origin: AutoSyncOrigin::AlreadyAligned,
+            confidence: 0.0,
+        }
+    }
 }
 
 /// Strips noisy YouTube tags (`(Official Music Video)`, `[Lyrics]`, etc.) while keeping meaningful

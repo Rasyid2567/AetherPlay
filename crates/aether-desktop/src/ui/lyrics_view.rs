@@ -16,6 +16,7 @@ pub fn view<'a>(
     loading: bool,
     pos_ms: u64,
     lyrics_offset_ms: i64,
+    lyrics_auto_syncing: bool,
     anim_time: f32,
     mesh_colors: [[f32; 3]; 4],
     low_power: bool,
@@ -103,6 +104,18 @@ pub fn view<'a>(
             format!("Sync {:+.2}s", lyrics_offset_ms as f64 / 1000.0)
         };
         let sync_group = row![
+            button(
+                text(if lyrics_auto_syncing {
+                    "Syncing..."
+                } else {
+                    "Auto"
+                })
+                .size(11)
+                .font(theme::font_semibold()),
+            )
+            .padding([6, 10])
+            .style(lyrics_glass_pill(lyrics_auto_syncing))
+            .on_press_maybe((!lyrics_auto_syncing).then_some(Message::TriggerLyricsAutoSync)),
             button(text("-").size(12).font(theme::font_semibold()))
                 .padding([6, 10])
                 .style(lyrics_glass_pill(false))

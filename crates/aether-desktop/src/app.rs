@@ -13,7 +13,7 @@ use aether_core::{
     Settings, ShelfItem, SponsorSegment, SpotifyPlaylistSummary, Track, YtmAccountAuth,
     YtmLibrarySnapshot,
 };
-use aether_lyrics::{LyricsDocument, LyricsService};
+use aether_lyrics::{AudioSyncSource, AutoSyncOrigin, LyricsDocument, LyricsService, SyncLevel};
 use aether_ytm::{
     ensure_fresh_spotify_token, fetch_sponsor_segments, fetch_spotify_liked_payload,
     fetch_spotify_oauth_payload, fetch_spotify_public, fetch_spotify_user_playlists,
@@ -183,6 +183,8 @@ pub struct AetherApp {
     stream_generation: u64,
     gapless_prefetched_for: Option<String>,
     gapless_queued_video_id: Option<String>,
+    active_audio_source: Option<AudioSyncSource>,
+    gapless_audio_source: Option<(String, AudioSyncSource)>,
     radio_fetching: bool,
     cached_bytes: u64,
     history_tracker: Option<ActiveHistoryTracker>,
@@ -195,6 +197,9 @@ pub struct AetherApp {
     active_lyrics: Option<LyricsDocument>,
     lyrics_loading: bool,
     lyrics_offset_ms: i64,
+    lyrics_offset_has_saved: bool,
+    lyrics_manual_touched: bool,
+    lyrics_auto_syncing: bool,
     manual_scroll_until: Option<Instant>,
     lyrics_resync_gen: u64,
     lyrics_settle_until: Option<Instant>,
@@ -371,6 +376,8 @@ impl AetherApp {
             stream_generation: 0,
             gapless_prefetched_for: None,
             gapless_queued_video_id: None,
+            active_audio_source: None,
+            gapless_audio_source: None,
             radio_fetching: false,
             cached_bytes,
             history_tracker: None,
@@ -379,6 +386,9 @@ impl AetherApp {
             active_lyrics: None,
             lyrics_loading: false,
             lyrics_offset_ms: 0,
+            lyrics_offset_has_saved: false,
+            lyrics_manual_touched: false,
+            lyrics_auto_syncing: false,
             manual_scroll_until: None,
             lyrics_resync_gen: 0,
             lyrics_settle_until: None,
@@ -844,6 +854,11 @@ impl AetherApp {
                             self.history_tracker = None;
                             self.current_index = None;
                             self.lyrics_offset_ms = 0;
+                            self.lyrics_offset_has_saved = false;
+                            self.lyrics_manual_touched = false;
+                            self.lyrics_auto_syncing = false;
+                            self.active_audio_source = None;
+                            self.gapless_audio_source = None;
                             self.audio.send(AudioCommand::Stop);
                             self.clock.reset(0.0);
                             self.sync_mpris(true);
@@ -866,6 +881,11 @@ impl AetherApp {
                 self.current_index = None;
                 self.active_lyrics = None;
                 self.lyrics_offset_ms = 0;
+                self.lyrics_offset_has_saved = false;
+                self.lyrics_manual_touched = false;
+                self.lyrics_auto_syncing = false;
+                self.active_audio_source = None;
+                self.gapless_audio_source = None;
                 self.lyrics_settle_until = None;
                 self.gapless_queued_video_id = None;
                 self.gapless_prefetched_for = None;
@@ -972,13 +992,19 @@ impl AetherApp {
                 }
                 match result {
                     Ok(ResolvedTarget::CachedFile(path)) => {
+                        self.active_audio_source = Some(AudioSyncSource::LocalFile(path.clone()));
                         self.audio.send(AudioCommand::PlayFile { path, video_id });
+                        return self.maybe_spawn_auto_sync(false);
                     }
                     Ok(ResolvedTarget::RemoteStream {
                         url,
                         user_agent,
                         mime_type,
                     }) => {
+                        self.active_audio_source = Some(AudioSyncSource::RemoteUrl {
+                            url: url.clone(),
+                            user_agent: user_agent.clone(),
+                        });
                         self.audio.send(AudioCommand::PlayUrl {
                             url: url.clone(),
                             user_agent: user_agent.clone(),
@@ -991,6 +1017,7 @@ impl AetherApp {
                             mime_type,
                             self.settings.audio_cache_max_mb,
                         );
+                        return self.maybe_spawn_auto_sync(false);
                     }
                     Err(e) => {
                         self.clock.set_playing(false);
@@ -1009,6 +1036,10 @@ impl AetherApp {
                 }
                 match result {
                     Ok(ResolvedTarget::CachedFile(path)) => {
+                        self.gapless_audio_source = Some((
+                            video_id.clone(),
+                            AudioSyncSource::LocalFile(path.clone()),
+                        ));
                         self.audio
                             .send(AudioCommand::AppendGaplessFile { path, video_id: video_id.clone() });
                         self.gapless_queued_video_id = Some(video_id);
@@ -1018,6 +1049,13 @@ impl AetherApp {
                         user_agent,
                         mime_type,
                     }) => {
+                        self.gapless_audio_source = Some((
+                            video_id.clone(),
+                            AudioSyncSource::RemoteUrl {
+                                url: url.clone(),
+                                user_agent: user_agent.clone(),
+                            },
+                        ));
                         self.audio.send(AudioCommand::AppendGaplessUrl {
                             url: url.clone(),
                             user_agent: user_agent.clone(),
@@ -1103,6 +1141,7 @@ impl AetherApp {
                     self.manual_scroll_until = None;
                     self.lyrics_resync_gen = self.lyrics_resync_gen.wrapping_add(1);
                     self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(1400));
+                    return self.maybe_spawn_auto_sync(false);
                 }
                 Task::none()
             }
@@ -1120,17 +1159,71 @@ impl AetherApp {
             Message::AdjustLyricsOffsetMs(delta) => {
                 let next = (self.lyrics_offset_ms + delta).clamp(-30_000, 30_000);
                 self.lyrics_offset_ms = next;
+                self.lyrics_offset_has_saved = true;
+                self.lyrics_manual_touched = true;
                 self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(900));
                 if let Some(track) = self.active_track() {
-                    let _ = self.db.set_lyrics_offset_ms(&track.video_id, next);
+                    let _ = self
+                        .db
+                        .set_lyrics_offset_entry(&track.video_id, next, false);
                 }
                 Task::none()
             }
             Message::ResetLyricsOffset => {
                 self.lyrics_offset_ms = 0;
+                self.lyrics_offset_has_saved = true;
+                self.lyrics_manual_touched = true;
                 self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(900));
                 if let Some(track) = self.active_track() {
-                    let _ = self.db.set_lyrics_offset_ms(&track.video_id, 0);
+                    let _ = self.db.set_lyrics_offset_entry(&track.video_id, 0, false);
+                }
+                Task::none()
+            }
+            Message::TriggerLyricsAutoSync => self.maybe_spawn_auto_sync(true),
+            Message::LyricsAutoSyncCompleted {
+                video_id,
+                manual,
+                result,
+            } => {
+                let existing_is_manual = self
+                    .db
+                    .get_lyrics_offset_entry(&video_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|e| !e.is_auto);
+                if manual || !existing_is_manual {
+                    let _ = self
+                        .db
+                        .set_lyrics_offset_entry(&video_id, result.offset_ms, true);
+                }
+
+                if self.active_track().map(|t| t.video_id.as_str()) == Some(video_id.as_str()) {
+                    self.lyrics_auto_syncing = false;
+                    if manual || !self.lyrics_manual_touched {
+                        self.lyrics_offset_ms = result.offset_ms;
+                        self.lyrics_offset_has_saved = true;
+                        self.lyrics_settle_until =
+                            Some(Instant::now() + Duration::from_millis(1200));
+                        match result.origin {
+                            AutoSyncOrigin::YtmReference => {
+                                let secs = result.offset_ms as f64 / 1000.0;
+                                self.show_toast(&format!(
+                                    "Auto-synced lyrics ({secs:+.2}s · YTM ref)"
+                                ));
+                            }
+                            AutoSyncOrigin::VocalAudio => {
+                                let secs = result.offset_ms as f64 / 1000.0;
+                                self.show_toast(&format!(
+                                    "Auto-synced lyrics ({secs:+.2}s · Vocal DSP)"
+                                ));
+                            }
+                            AutoSyncOrigin::AlreadyAligned => {
+                                if manual {
+                                    self.show_toast("Lyrics already aligned with audio");
+                                }
+                            }
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -1237,6 +1330,14 @@ impl AetherApp {
             Message::ToggleLyricsRomanization(enabled) => {
                 self.settings.lyrics_romanization = enabled;
                 self.save_settings();
+                Task::none()
+            }
+            Message::ToggleLyricsAutoSync(enabled) => {
+                self.settings.lyrics_auto_sync = enabled;
+                self.save_settings();
+                if enabled {
+                    return self.maybe_spawn_auto_sync(false);
+                }
                 Task::none()
             }
             Message::SetCacheLimitMb(mb) => {
@@ -2002,6 +2103,7 @@ impl AetherApp {
                 self.lyrics_loading,
                 lyrics_pos_ms,
                 self.lyrics_offset_ms,
+                self.lyrics_auto_syncing,
                 self.anim_time,
                 self.current_palette.mesh,
                 self.settings.lyrics_low_power,
@@ -2107,6 +2209,7 @@ impl AetherApp {
                     self.lyrics_loading,
                     lyrics_pos_ms,
                     self.lyrics_offset_ms,
+                    self.lyrics_auto_syncing,
                     self.anim_time,
                     self.current_palette.mesh,
                     self.settings.lyrics_low_power,
@@ -2427,6 +2530,7 @@ impl AetherApp {
         let gen = self.stream_generation;
         self.gapless_prefetched_for = None;
         self.gapless_queued_video_id = None;
+        self.gapless_audio_source = None;
         self.seeking_preview = None;
         self.clock.reset(track.duration_secs.unwrap_or(0) as f64);
         self.clock.set_buffering(true);
@@ -2477,7 +2581,19 @@ impl AetherApp {
         self.skipped_segments.clear();
         self.active_lyrics = None;
         self.lyrics_loading = true;
-        self.lyrics_offset_ms = self.db.get_lyrics_offset_ms(&track.video_id).unwrap_or(0);
+        let offset_entry = self
+            .db
+            .get_lyrics_offset_entry(&track.video_id)
+            .ok()
+            .flatten();
+        self.lyrics_offset_ms = offset_entry.map(|e| e.offset_ms).unwrap_or(0);
+        self.lyrics_offset_has_saved = offset_entry.is_some();
+        self.lyrics_manual_touched = false;
+        self.lyrics_auto_syncing = false;
+        self.active_audio_source = self
+            .audio_cache
+            .lookup_cached_file(&track.video_id)
+            .map(AudioSyncSource::LocalFile);
         self.manual_scroll_until = None;
         self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(1400));
 
@@ -2734,12 +2850,20 @@ impl AetherApp {
                     let next_track = self.queue[next_idx].clone();
                     if self.gapless_queued_video_id.as_deref() == Some(&next_track.video_id) {
                         // mpv already transitioned seamlessly to the appended track!
+                        let gapless_src = self
+                            .gapless_audio_source
+                            .take()
+                            .filter(|(vid, _)| vid == &next_track.video_id)
+                            .map(|(_, src)| src);
                         self.current_index = Some(next_idx);
                         self.gapless_queued_video_id = None;
                         self.gapless_prefetched_for = None;
                         self.clock.reset(next_track.duration_secs.unwrap_or(0) as f64);
                         self.clock.set_playing(true);
                         let tasks = self.on_track_activated(&next_track);
+                        if self.active_audio_source.is_none() {
+                            self.active_audio_source = gapless_src;
+                        }
                         return Task::batch(tasks);
                     }
                     return self.play_index(next_idx);
@@ -3095,6 +3219,51 @@ impl AetherApp {
             tracker.last_watchtime_ping_at = Instant::now();
         }
         task
+    }
+
+    fn maybe_spawn_auto_sync(&mut self, manual: bool) -> Task<Message> {
+        if self.lyrics_auto_syncing {
+            return Task::none();
+        }
+        let Some(track) = self.active_track().cloned() else {
+            return Task::none();
+        };
+        let Some(doc) = self.active_lyrics.clone() else {
+            return Task::none();
+        };
+        if doc.sync_level == SyncLevel::Plain || doc.lines.len() < 3 {
+            return Task::none();
+        }
+        if !manual
+            && (!self.settings.lyrics_auto_sync
+                || self.lyrics_offset_has_saved
+                || self.active_audio_source.is_none())
+        {
+            return Task::none();
+        }
+
+        let audio_src = self
+            .audio_cache
+            .lookup_cached_file(&track.video_id)
+            .map(AudioSyncSource::LocalFile)
+            .or_else(|| self.active_audio_source.clone());
+
+        self.lyrics_auto_syncing = true;
+        let lyrics_svc = Arc::clone(&self.lyrics_svc);
+        let vid = track.video_id;
+        let vid_ret = vid.clone();
+        Task::perform(
+            async move {
+                lyrics_svc
+                    .auto_align_lyrics(&vid, &doc, audio_src.as_ref(), manual)
+                    .await
+            },
+            move |result| Message::LyricsAutoSyncCompleted {
+                video_id: vid_ret,
+                manual,
+                result,
+            },
+        )
     }
 }
 

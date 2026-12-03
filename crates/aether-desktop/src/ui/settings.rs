@@ -704,6 +704,14 @@ pub fn view<'a>(
                 Message::ToggleLyricsRomanization,
                 pal,
             ),
+            divider(pal),
+            toggle_row(
+                "Auto-Sync Lyrics to Audio",
+                "Automatically align synced lyrics to the track's vocal timing using YouTube reference & audio analysis.",
+                settings.lyrics_auto_sync,
+                Message::ToggleLyricsAutoSync,
+                pal,
+            ),
         ]
         .spacing(14),
         pal,

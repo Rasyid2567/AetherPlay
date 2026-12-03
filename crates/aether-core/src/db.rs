@@ -28,6 +28,13 @@ pub struct AudioCacheEntry {
     pub last_accessed_at: i64,
 }
 
+/// Persistent per-track lyrics timing offset record stored in SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LyricsOffsetEntry {
+    pub offset_ms: i64,
+    pub is_auto: bool,
+}
+
 /// Thread-safe SQLite store for AetherPlay caches and recent playback history.
 pub struct Database {
     conn: Mutex<Connection>,
@@ -127,10 +134,25 @@ impl Database {
             CREATE TABLE IF NOT EXISTS lyrics_offsets (
                 video_id TEXT PRIMARY KEY,
                 offset_ms INTEGER NOT NULL,
+                is_auto INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL
             );
             "#,
         )?;
+
+        // Add `is_auto` to existing databases created before auto-sync tracking.
+        let has_is_auto = {
+            let mut stmt = conn.prepare("PRAGMA table_info(lyrics_offsets)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let found = cols.filter_map(|c| c.ok()).any(|c| c == "is_auto");
+            found
+        };
+        if !has_is_auto {
+            conn.execute(
+                "ALTER TABLE lyrics_offsets ADD COLUMN is_auto INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -682,39 +704,57 @@ impl Database {
         Ok(())
     }
 
-    /// Returns persistent per-track lyrics timing offset in milliseconds (`0` if unset).
-    pub fn get_lyrics_offset_ms(&self, video_id: &str) -> Result<i64> {
+    /// Returns persistent per-track lyrics timing offset record, if saved.
+    pub fn get_lyrics_offset_entry(&self, video_id: &str) -> Result<Option<LyricsOffsetEntry>> {
         let conn = self.conn.lock().expect("database mutex poisoned");
         let row = conn
             .query_row(
-                "SELECT offset_ms FROM lyrics_offsets WHERE video_id = ?1",
+                "SELECT offset_ms, is_auto FROM lyrics_offsets WHERE video_id = ?1",
                 params![video_id],
-                |r| r.get(0),
+                |r| {
+                    Ok(LyricsOffsetEntry {
+                        offset_ms: r.get(0)?,
+                        is_auto: r.get::<_, i64>(1)? != 0,
+                    })
+                },
             )
             .optional()?;
-        Ok(row.unwrap_or(0))
+        Ok(row)
     }
 
-    /// Saves persistent per-track lyrics timing offset (`0` deletes row; clamped to `±30_000` ms).
-    pub fn set_lyrics_offset_ms(&self, video_id: &str, offset_ms: i64) -> Result<()> {
+    /// Saves persistent per-track lyrics timing offset record (`is_auto` = automatic vs manual,
+    /// always upserting even when `offset_ms == 0` so already-aligned tracks are remembered).
+    pub fn set_lyrics_offset_entry(
+        &self,
+        video_id: &str,
+        offset_ms: i64,
+        is_auto: bool,
+    ) -> Result<()> {
         let conn = self.conn.lock().expect("database mutex poisoned");
-        if offset_ms == 0 {
-            conn.execute(
-                "DELETE FROM lyrics_offsets WHERE video_id = ?1",
-                params![video_id],
-            )?;
-        } else {
-            let clamped = offset_ms.clamp(-30_000, 30_000);
-            conn.execute(
-                "INSERT INTO lyrics_offsets (video_id, offset_ms, updated_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(video_id) DO UPDATE SET
-                   offset_ms = excluded.offset_ms,
-                   updated_at = excluded.updated_at",
-                params![video_id, clamped, unix_now()],
-            )?;
-        }
+        let clamped = offset_ms.clamp(-30_000, 30_000);
+        conn.execute(
+            "INSERT INTO lyrics_offsets (video_id, offset_ms, is_auto, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(video_id) DO UPDATE SET
+               offset_ms = excluded.offset_ms,
+               is_auto = excluded.is_auto,
+               updated_at = excluded.updated_at",
+            params![video_id, clamped, i64::from(is_auto), unix_now()],
+        )?;
         Ok(())
+    }
+
+    /// Returns persistent per-track lyrics timing offset in milliseconds (`0` if unset).
+    pub fn get_lyrics_offset_ms(&self, video_id: &str) -> Result<i64> {
+        Ok(self
+            .get_lyrics_offset_entry(video_id)?
+            .map(|e| e.offset_ms)
+            .unwrap_or(0))
+    }
+
+    /// Saves manual persistent per-track lyrics timing offset (clamped to `±30_000` ms).
+    pub fn set_lyrics_offset_ms(&self, video_id: &str, offset_ms: i64) -> Result<()> {
+        self.set_lyrics_offset_entry(video_id, offset_ms, false)
     }
 }
 
@@ -865,13 +905,27 @@ mod tests {
     #[test]
     fn lyrics_offset_roundtrip() {
         let db = Database::open_in_memory().unwrap();
+        assert!(db.get_lyrics_offset_entry("vid_off").unwrap().is_none());
         assert_eq!(db.get_lyrics_offset_ms("vid_off").unwrap(), 0);
 
         db.set_lyrics_offset_ms("vid_off", 750).unwrap();
+        assert_eq!(
+            db.get_lyrics_offset_entry("vid_off").unwrap(),
+            Some(LyricsOffsetEntry {
+                offset_ms: 750,
+                is_auto: false
+            })
+        );
         assert_eq!(db.get_lyrics_offset_ms("vid_off").unwrap(), 750);
 
-        db.set_lyrics_offset_ms("vid_off", -1250).unwrap();
-        assert_eq!(db.get_lyrics_offset_ms("vid_off").unwrap(), -1250);
+        db.set_lyrics_offset_entry("vid_off", -1250, true).unwrap();
+        assert_eq!(
+            db.get_lyrics_offset_entry("vid_off").unwrap(),
+            Some(LyricsOffsetEntry {
+                offset_ms: -1250,
+                is_auto: true
+            })
+        );
 
         // Clamped to +/-30_000 ms
         db.set_lyrics_offset_ms("vid_off", 45_000).unwrap();
@@ -879,8 +933,15 @@ mod tests {
         db.set_lyrics_offset_ms("vid_off", -45_000).unwrap();
         assert_eq!(db.get_lyrics_offset_ms("vid_off").unwrap(), -30_000);
 
-        // Zero deletes the row
-        db.set_lyrics_offset_ms("vid_off", 0).unwrap();
+        // Saving 0 remembers explicit aligned/reset state (persists entry with 0ms)
+        db.set_lyrics_offset_entry("vid_off", 0, true).unwrap();
+        assert_eq!(
+            db.get_lyrics_offset_entry("vid_off").unwrap(),
+            Some(LyricsOffsetEntry {
+                offset_ms: 0,
+                is_auto: true
+            })
+        );
         assert_eq!(db.get_lyrics_offset_ms("vid_off").unwrap(), 0);
     }
 }

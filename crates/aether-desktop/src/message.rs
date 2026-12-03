@@ -6,7 +6,7 @@ use aether_core::{
     SpotifyAuth, SpotifyPlaylistSummary, SponsorSegment, Track, YtmAccountAuth, YtmAccountInfo,
     YtmLibrarySnapshot,
 };
-use aether_lyrics::LyricsDocument;
+use aether_lyrics::{AutoSyncResult, LyricsDocument};
 use aether_ytm::{GoogleDeviceCode, GoogleOAuthFlow, ImportEvent, PlaybackTrackingSession};
 use iced::{keyboard, window, Size};
 
@@ -127,6 +127,12 @@ pub enum Message {
     ResyncLyrics,
     AdjustLyricsOffsetMs(i64),
     ResetLyricsOffset,
+    TriggerLyricsAutoSync,
+    LyricsAutoSyncCompleted {
+        video_id: String,
+        manual: bool,
+        result: AutoSyncResult,
+    },
     SeekToLyricLine(u64),
 
     // Visuals & animation
@@ -145,6 +151,7 @@ pub enum Message {
     ToggleDynamicAccent(bool),
     ToggleLyricsLowPower(bool),
     ToggleLyricsRomanization(bool),
+    ToggleLyricsAutoSync(bool),
     SetCacheLimitMb(u64),
     ClearAudioCache,
 
