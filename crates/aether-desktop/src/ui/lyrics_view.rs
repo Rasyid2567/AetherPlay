@@ -15,6 +15,7 @@ pub fn view<'a>(
     lyrics: Option<&'a LyricsDocument>,
     loading: bool,
     pos_ms: u64,
+    lyrics_offset_ms: i64,
     anim_time: f32,
     mesh_colors: [[f32; 3]; 4],
     low_power: bool,
@@ -91,36 +92,67 @@ pub fn view<'a>(
         space().width(Length::Shrink).into()
     };
 
-    let top_actions = row![
-        left_top,
-        space().width(Length::Fill),
-        button(
-            text(if romanization { "Romaji On" } else { "Romaji Off" })
-                .size(11)
-                .font(theme::font_semibold()),
+    let show_sync = lyrics
+        .map(|d| d.sync_level != SyncLevel::Plain)
+        .unwrap_or(false);
+    let mut top_row = row![left_top, space().width(Length::Fill)];
+    if show_sync {
+        let sync_label = if lyrics_offset_ms == 0 {
+            "Sync 0.0s".to_string()
+        } else {
+            format!("Sync {:+.2}s", lyrics_offset_ms as f64 / 1000.0)
+        };
+        let sync_group = row![
+            button(text("-").size(12).font(theme::font_semibold()))
+                .padding([6, 10])
+                .style(lyrics_glass_pill(false))
+                .on_press(Message::AdjustLyricsOffsetMs(-250)),
+            button(text(sync_label).size(11).font(theme::font_semibold()))
+                .padding([6, 10])
+                .style(lyrics_glass_pill(lyrics_offset_ms != 0))
+                .on_press(Message::ResetLyricsOffset),
+            button(text("+").size(12).font(theme::font_semibold()))
+                .padding([6, 10])
+                .style(lyrics_glass_pill(false))
+                .on_press(Message::AdjustLyricsOffsetMs(250)),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        top_row = top_row.push(sync_group);
+    }
+    let top_actions = top_row
+        .push(
+            button(
+                text(if romanization { "Romaji On" } else { "Romaji Off" })
+                    .size(11)
+                    .font(theme::font_semibold()),
+            )
+            .padding([6, 12])
+            .style(lyrics_glass_pill(romanization))
+            .on_press(Message::ToggleLyricsRomanization(!romanization)),
         )
-        .padding([6, 12])
-        .style(lyrics_glass_pill(romanization))
-        .on_press(Message::ToggleLyricsRomanization(!romanization)),
-        button(
-            text(if low_power { "Static BG" } else { "Animated BG" })
-                .size(11)
-                .font(theme::font_semibold()),
+        .push(
+            button(
+                text(if low_power { "Static BG" } else { "Animated BG" })
+                    .size(11)
+                    .font(theme::font_semibold()),
+            )
+            .padding([6, 12])
+            .style(lyrics_glass_pill(!low_power))
+            .on_press(Message::ToggleLyricsLowPower(!low_power)),
         )
-        .padding([6, 12])
-        .style(lyrics_glass_pill(!low_power))
-        .on_press(Message::ToggleLyricsLowPower(!low_power)),
-        button(icon(
-            if fullscreen { Icon::Close } else { Icon::Expand },
-            15.0,
-            Color::from_rgba(1.0, 1.0, 1.0, 0.85),
-        ))
-        .padding([7, 9])
-        .style(theme::subtle_button(pal))
-        .on_press(Message::ToggleLyricsFullscreen),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+        .push(
+            button(icon(
+                if fullscreen { Icon::Close } else { Icon::Expand },
+                15.0,
+                Color::from_rgba(1.0, 1.0, 1.0, 0.85),
+            ))
+            .padding([7, 9])
+            .style(theme::subtle_button(pal))
+            .on_press(Message::ToggleLyricsFullscreen),
+        )
+        .spacing(8)
+        .align_y(Alignment::Center);
 
     let wide = window_width >= 880.0;
     let lyrics_pane = build_lyrics_pane(

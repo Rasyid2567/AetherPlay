@@ -680,7 +680,7 @@ where
                         if let Some(line) = state.lines.get(idx) {
                             state.manual_until = None;
                             state.last_resync_gen = self.resync_gen;
-                            shell.publish(Message::SeekAbsolute(line.start_ms as f64 / 1000.0));
+                            shell.publish(Message::SeekToLyricLine(line.start_ms));
                             shell.request_redraw();
                             shell.capture_event();
                         }

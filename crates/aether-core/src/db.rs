@@ -123,6 +123,12 @@ impl Database {
                 payload_json TEXT NOT NULL,
                 PRIMARY KEY (playlist_id, position)
             );
+
+            CREATE TABLE IF NOT EXISTS lyrics_offsets (
+                video_id TEXT PRIMARY KEY,
+                offset_ms INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             "#,
         )?;
         Ok(())
@@ -675,6 +681,41 @@ impl Database {
         tx.commit()?;
         Ok(())
     }
+
+    /// Returns persistent per-track lyrics timing offset in milliseconds (`0` if unset).
+    pub fn get_lyrics_offset_ms(&self, video_id: &str) -> Result<i64> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT offset_ms FROM lyrics_offsets WHERE video_id = ?1",
+                params![video_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.unwrap_or(0))
+    }
+
+    /// Saves persistent per-track lyrics timing offset (`0` deletes row; clamped to `±30_000` ms).
+    pub fn set_lyrics_offset_ms(&self, video_id: &str, offset_ms: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        if offset_ms == 0 {
+            conn.execute(
+                "DELETE FROM lyrics_offsets WHERE video_id = ?1",
+                params![video_id],
+            )?;
+        } else {
+            let clamped = offset_ms.clamp(-30_000, 30_000);
+            conn.execute(
+                "INSERT INTO lyrics_offsets (video_id, offset_ms, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(video_id) DO UPDATE SET
+                   offset_ms = excluded.offset_ms,
+                   updated_at = excluded.updated_at",
+                params![video_id, clamped, unix_now()],
+            )?;
+        }
+        Ok(())
+    }
 }
 
 fn unix_now() -> i64 {
@@ -819,5 +860,27 @@ mod tests {
         db.delete_local_playlist("pl_1").unwrap();
         assert!(db.get_local_playlist("pl_1").unwrap().is_none());
         assert!(db.list_local_playlists().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lyrics_offset_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.get_lyrics_offset_ms("vid_off").unwrap(), 0);
+
+        db.set_lyrics_offset_ms("vid_off", 750).unwrap();
+        assert_eq!(db.get_lyrics_offset_ms("vid_off").unwrap(), 750);
+
+        db.set_lyrics_offset_ms("vid_off", -1250).unwrap();
+        assert_eq!(db.get_lyrics_offset_ms("vid_off").unwrap(), -1250);
+
+        // Clamped to +/-30_000 ms
+        db.set_lyrics_offset_ms("vid_off", 45_000).unwrap();
+        assert_eq!(db.get_lyrics_offset_ms("vid_off").unwrap(), 30_000);
+        db.set_lyrics_offset_ms("vid_off", -45_000).unwrap();
+        assert_eq!(db.get_lyrics_offset_ms("vid_off").unwrap(), -30_000);
+
+        // Zero deletes the row
+        db.set_lyrics_offset_ms("vid_off", 0).unwrap();
+        assert_eq!(db.get_lyrics_offset_ms("vid_off").unwrap(), 0);
     }
 }

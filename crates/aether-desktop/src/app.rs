@@ -194,6 +194,7 @@ pub struct AetherApp {
     // Lyrics & Apple Music animation
     active_lyrics: Option<LyricsDocument>,
     lyrics_loading: bool,
+    lyrics_offset_ms: i64,
     manual_scroll_until: Option<Instant>,
     lyrics_resync_gen: u64,
     lyrics_settle_until: Option<Instant>,
@@ -377,6 +378,7 @@ impl AetherApp {
             skipped_segments: HashSet::new(),
             active_lyrics: None,
             lyrics_loading: false,
+            lyrics_offset_ms: 0,
             manual_scroll_until: None,
             lyrics_resync_gen: 0,
             lyrics_settle_until: None,
@@ -841,6 +843,7 @@ impl AetherApp {
                             let flush = self.flush_active_history(true);
                             self.history_tracker = None;
                             self.current_index = None;
+                            self.lyrics_offset_ms = 0;
                             self.audio.send(AudioCommand::Stop);
                             self.clock.reset(0.0);
                             self.sync_mpris(true);
@@ -862,6 +865,7 @@ impl AetherApp {
                 self.queue.clear();
                 self.current_index = None;
                 self.active_lyrics = None;
+                self.lyrics_offset_ms = 0;
                 self.lyrics_settle_until = None;
                 self.gapless_queued_video_id = None;
                 self.gapless_prefetched_for = None;
@@ -1112,6 +1116,33 @@ impl AetherApp {
                 self.lyrics_resync_gen = self.lyrics_resync_gen.wrapping_add(1);
                 self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(1400));
                 Task::none()
+            }
+            Message::AdjustLyricsOffsetMs(delta) => {
+                let next = (self.lyrics_offset_ms + delta).clamp(-30_000, 30_000);
+                self.lyrics_offset_ms = next;
+                self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(900));
+                if let Some(track) = self.active_track() {
+                    let _ = self.db.set_lyrics_offset_ms(&track.video_id, next);
+                }
+                Task::none()
+            }
+            Message::ResetLyricsOffset => {
+                self.lyrics_offset_ms = 0;
+                self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(900));
+                if let Some(track) = self.active_track() {
+                    let _ = self.db.set_lyrics_offset_ms(&track.video_id, 0);
+                }
+                Task::none()
+            }
+            Message::SeekToLyricLine(line_start_ms) => {
+                let target_secs =
+                    ((line_start_ms as i64 - self.lyrics_offset_ms).max(0) as f64) / 1000.0;
+                let task = self.on_history_seek(target_secs);
+                self.audio.send(AudioCommand::SeekAbsolute(target_secs));
+                self.clock.update_position(target_secs);
+                self.mpris.emit_seeked(target_secs);
+                self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(1400));
+                task
             }
 
             Message::ThumbLoaded { url, size, loaded } => {
@@ -1952,7 +1983,8 @@ impl AetherApp {
             .map(|vid| self.liked_ids.contains(vid))
             .unwrap_or(false);
         let pos_secs = self.seeking_preview.unwrap_or_else(|| self.clock.current_secs());
-        let pos_ms = (pos_secs * 1000.0).round() as u64;
+        let lyrics_pos_ms =
+            (pos_secs * 1000.0 + self.lyrics_offset_ms as f64).round().max(0.0) as u64;
         let dur_secs = if self.clock.duration_secs > 0.0 {
             self.clock.duration_secs
         } else {
@@ -1968,7 +2000,8 @@ impl AetherApp {
                 active_track,
                 self.active_lyrics.as_ref(),
                 self.lyrics_loading,
-                pos_ms,
+                lyrics_pos_ms,
+                self.lyrics_offset_ms,
                 self.anim_time,
                 self.current_palette.mesh,
                 self.settings.lyrics_low_power,
@@ -2072,7 +2105,8 @@ impl AetherApp {
                     active_track,
                     self.active_lyrics.as_ref(),
                     self.lyrics_loading,
-                    pos_ms,
+                    lyrics_pos_ms,
+                    self.lyrics_offset_ms,
                     self.anim_time,
                     self.current_palette.mesh,
                     self.settings.lyrics_low_power,
@@ -2443,6 +2477,7 @@ impl AetherApp {
         self.skipped_segments.clear();
         self.active_lyrics = None;
         self.lyrics_loading = true;
+        self.lyrics_offset_ms = self.db.get_lyrics_offset_ms(&track.video_id).unwrap_or(0);
         self.manual_scroll_until = None;
         self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(1400));
 

@@ -165,6 +165,7 @@ pub fn parse_ttml(xml: &str, provider: &str) -> Result<LyricsDocument> {
 pub fn parse_lrc(lrc: &str, provider: &str) -> LyricsDocument {
     let mut lines: Vec<LyricLine> = Vec::new();
     let mut any_word_sync = false;
+    let mut offset_ms: i64 = 0;
 
     for raw_line in lrc.lines() {
         let trimmed = raw_line.trim();
@@ -181,7 +182,14 @@ pub fn parse_lrc(lrc: &str, provider: &str) -> LyricsDocument {
                 timestamps.push(ms);
                 rest = &rest[close + 1..];
             } else {
-                // Metadata tag like [ar:...] or [ti:...]
+                // Metadata tag like [ar:...], [ti:...], or [offset:500]
+                if let Some((key, val)) = tag.split_once(':') {
+                    if key.trim().eq_ignore_ascii_case("offset") {
+                        if let Ok(parsed) = val.trim().parse::<i64>() {
+                            offset_ms = parsed;
+                        }
+                    }
+                }
                 rest = "";
                 break;
             }
@@ -210,6 +218,17 @@ pub fn parse_lrc(lrc: &str, provider: &str) -> LyricsDocument {
                 is_background: false,
                 words: words.clone(),
             });
+        }
+    }
+
+    if offset_ms != 0 {
+        for line in &mut lines {
+            line.start_ms = apply_lrc_offset(line.start_ms, offset_ms);
+            line.end_ms = apply_lrc_offset(line.end_ms, offset_ms).max(line.start_ms + 500);
+            for w in &mut line.words {
+                w.start_ms = apply_lrc_offset(w.start_ms, offset_ms);
+                w.end_ms = apply_lrc_offset(w.end_ms, offset_ms).max(w.start_ms + 30);
+            }
         }
     }
 
@@ -466,6 +485,10 @@ fn parse_enhanced_words(content: &str) -> (String, Vec<LyricWord>) {
     (normalize_whitespace(&plain), cleaned_words)
 }
 
+fn apply_lrc_offset(ms: u64, offset_ms: i64) -> u64 {
+    (ms as i64 - offset_ms).max(0) as u64
+}
+
 fn parse_bracket_time(tag: &str) -> Option<u64> {
     let mut parts = tag.trim().split(':');
     let mins: u64 = parts.next()?.parse().ok()?;
@@ -567,6 +590,25 @@ mod tests {
         assert_eq!(doc.lines[0].words.len(), 3);
         assert_eq!(doc.lines[0].text, "Never gonna");
         assert_eq!(doc.lines[0].end_ms, 10_000);
+    }
+
+    #[test]
+    fn parses_lrc_offset_tag() {
+        let positive = "[offset:500]\n[00:00.30] <00:00.30>Ear<00:00.70>ly\n[00:05.00] Line two";
+        let doc_pos = parse_lrc(positive, "LRCLIB");
+        // [offset:+500] shifts 500ms earlier, clamping at 0
+        assert_eq!(doc_pos.lines[0].start_ms, 0);
+        assert_eq!(doc_pos.lines[0].words[0].start_ms, 0);
+        assert_eq!(doc_pos.lines[0].words[1].start_ms, 200);
+        assert_eq!(doc_pos.lines[1].start_ms, 4_500);
+
+        let negative = "[offset:-750]\n[00:02.00] <00:02.00>Late<00:02.50>r\n[00:04.00] End";
+        let doc_neg = parse_lrc(negative, "LRCLIB");
+        // [offset:-750] shifts 750ms later
+        assert_eq!(doc_neg.lines[0].start_ms, 2_750);
+        assert_eq!(doc_neg.lines[0].words[0].start_ms, 2_750);
+        assert_eq!(doc_neg.lines[0].words[1].start_ms, 3_250);
+        assert_eq!(doc_neg.lines[1].start_ms, 4_750);
     }
 
     #[test]

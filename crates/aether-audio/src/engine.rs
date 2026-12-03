@@ -66,6 +66,7 @@ pub struct PlaybackClock {
     pub duration_secs: f64,
     pub is_playing: bool,
     pub is_buffering: bool,
+    rate_scale: f64,
     last_sync: Instant,
 }
 
@@ -76,6 +77,7 @@ impl Default for PlaybackClock {
             duration_secs: 0.0,
             is_playing: false,
             is_buffering: false,
+            rate_scale: 1.0,
             last_sync: Instant::now(),
         }
     }
@@ -87,15 +89,17 @@ impl PlaybackClock {
         self.duration_secs = duration_secs.max(0.0);
         self.is_playing = false;
         self.is_buffering = false;
+        self.rate_scale = 1.0;
         self.last_sync = Instant::now();
     }
 
     pub fn update_position(&mut self, pos_secs: f64) {
         self.last_reported_secs = pos_secs.max(0.0);
+        self.rate_scale = 1.0;
         self.last_sync = Instant::now();
     }
 
-    /// Smoothly reconciles continuous `mpv` `time-pos` updates without backward jitter.
+    /// Reconciles `mpv` `time-pos` updates with a monotonic phase-locked rate scale.
     pub fn sync_from_audio(&mut self, pos_secs: f64) {
         let clamped = pos_secs.max(0.0);
         if !self.is_playing || self.is_buffering {
@@ -104,15 +108,16 @@ impl PlaybackClock {
         }
         let predicted = self.current_secs();
         let drift = clamped - predicted;
-        if drift.abs() > 0.25 {
+        if drift.abs() > 0.35 {
             self.update_position(clamped);
-        } else if drift >= 0.0 {
-            self.last_reported_secs = predicted + drift * 0.14;
-            self.last_sync = Instant::now();
-        } else if drift < -0.06 {
-            // Gently hold predicted clock if ahead; never step backwards during steady playback.
+        } else {
             self.last_reported_secs = predicted;
             self.last_sync = Instant::now();
+            self.rate_scale = if drift.abs() < 0.015 {
+                1.0
+            } else {
+                (1.0 + drift * 1.4).clamp(0.82, 1.22)
+            };
         }
     }
 
@@ -121,6 +126,7 @@ impl PlaybackClock {
             self.last_reported_secs = self.current_secs();
         }
         self.is_playing = playing;
+        self.rate_scale = 1.0;
         self.last_sync = Instant::now();
     }
 
@@ -129,13 +135,14 @@ impl PlaybackClock {
             self.last_reported_secs = self.current_secs();
         }
         self.is_buffering = buffering;
+        self.rate_scale = 1.0;
         self.last_sync = Instant::now();
     }
 
     /// Returns interpolated playback position in seconds.
     pub fn current_secs(&self) -> f64 {
         let pos = if self.is_playing && !self.is_buffering {
-            self.last_reported_secs + self.last_sync.elapsed().as_secs_f64()
+            self.last_reported_secs + self.last_sync.elapsed().as_secs_f64() * self.rate_scale
         } else {
             self.last_reported_secs
         };
@@ -393,4 +400,39 @@ fn handle_command(mpv: &MpvInstance, cmd: AudioCommand) -> Result<()> {
         AudioCommand::Shutdown => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_clock_monotonic_pll_converges_without_backward_jump() {
+        let mut clock = PlaybackClock::default();
+        clock.reset(200.0);
+        clock.set_playing(true);
+        clock.update_position(10.0);
+
+        // Positive drift (audio ahead of predicted clock): speeds rate_scale slightly up smoothly.
+        clock.sync_from_audio(10.18);
+        assert!(clock.rate_scale > 1.0 && clock.rate_scale <= 1.22);
+        let after_ahead = clock.current_secs();
+        assert!(after_ahead >= 10.0);
+
+        // Small negative drift (clock slightly ahead of audio): slows rate_scale without stepping backwards.
+        let before = clock.current_secs();
+        clock.sync_from_audio((before - 0.15).max(0.0));
+        assert!(clock.rate_scale < 1.0 && clock.rate_scale >= 0.82);
+        assert!(clock.current_secs() >= before);
+
+        // Near-zero drift locks rate_scale back to 1.0.
+        let cur = clock.current_secs();
+        clock.sync_from_audio(cur + 0.005);
+        assert!((clock.rate_scale - 1.0).abs() < 1e-9);
+
+        // Large seek/stall (> 0.35s) hard-snaps immediately and resets rate_scale.
+        clock.sync_from_audio(50.0);
+        assert!((clock.current_secs() - 50.0).abs() < 0.1);
+        assert!((clock.rate_scale - 1.0).abs() < 1e-9);
+    }
 }

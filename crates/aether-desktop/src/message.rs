@@ -125,6 +125,9 @@ pub enum Message {
     },
     LyricsManualScroll,
     ResyncLyrics,
+    AdjustLyricsOffsetMs(i64),
+    ResetLyricsOffset,
+    SeekToLyricLine(u64),
 
     // Visuals & animation
     ThumbLoaded {
