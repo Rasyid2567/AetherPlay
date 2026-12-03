@@ -21,7 +21,7 @@ use aether_ytm::{
     parse_google_client_json, parse_spotify_url, parse_ytm_cookie_input, poll_google_device_token,
     request_google_device_code, run_spotify_import_job, start_google_desktop_pkce_login,
     start_spotify_pkce_login, AuthHeaders, GoogleDeviceCode, GoogleOAuthFlow, ImportEvent,
-    SpotifyTarget, YtmClient, SPOTIFY_LIKED_ID,
+    PlaybackTrackingSession, SpotifyTarget, YtmClient, SPOTIFY_LIKED_ID,
 };
 use futures_core::Stream;
 use iced::clipboard;
@@ -109,6 +109,18 @@ fn spawn_import_stream(data: &SharedReceiver<ImportEvent>) -> impl Stream<Item =
     Mapped(UnboundedRxStream { rx })
 }
 
+#[derive(Debug, Clone)]
+struct ActiveHistoryTracker {
+    video_id: String,
+    session: Option<PlaybackTrackingSession>,
+    started_at: Instant,
+    playback_ping_sent: bool,
+    segment_start_secs: f64,
+    last_pos_secs: f64,
+    last_watchtime_ping_at: Instant,
+    final_sent: bool,
+}
+
 pub struct AetherApp {
     paths: AppPaths,
     settings: Settings,
@@ -173,6 +185,7 @@ pub struct AetherApp {
     gapless_queued_video_id: Option<String>,
     radio_fetching: bool,
     cached_bytes: u64,
+    history_tracker: Option<ActiveHistoryTracker>,
 
     // SponsorBlock
     sponsor_segments: Vec<SponsorSegment>,
@@ -359,6 +372,7 @@ impl AetherApp {
             gapless_queued_video_id: None,
             radio_fetching: false,
             cached_bytes,
+            history_tracker: None,
             sponsor_segments: Vec::new(),
             skipped_segments: HashSet::new(),
             active_lyrics: None,
@@ -824,10 +838,13 @@ impl AetherApp {
                 if let Some(cur) = self.current_index {
                     if idx == cur {
                         if self.queue.is_empty() {
+                            let flush = self.flush_active_history(true);
+                            self.history_tracker = None;
                             self.current_index = None;
                             self.audio.send(AudioCommand::Stop);
                             self.clock.reset(0.0);
                             self.sync_mpris(true);
+                            return flush;
                         } else {
                             let next_idx = cur.min(self.queue.len() - 1);
                             return self.play_index(next_idx);
@@ -840,6 +857,8 @@ impl AetherApp {
                 Task::none()
             }
             Message::ClearQueue => {
+                let flush = self.flush_active_history(true);
+                self.history_tracker = None;
                 self.queue.clear();
                 self.current_index = None;
                 self.active_lyrics = None;
@@ -849,7 +868,7 @@ impl AetherApp {
                 self.audio.send(AudioCommand::Stop);
                 self.clock.reset(0.0);
                 self.sync_mpris(true);
-                Task::none()
+                flush
             }
             Message::TogglePlayPause => {
                 if self.active_track().is_none() {
@@ -869,10 +888,11 @@ impl AetherApp {
             }
             Message::PrevTrack => {
                 if self.clock.current_secs() > 3.0 {
+                    let task = self.on_history_seek(0.0);
                     self.audio.send(AudioCommand::SeekAbsolute(0.0));
                     self.clock.update_position(0.0);
                     self.mpris.emit_seeked(0.0);
-                    return Task::none();
+                    return task;
                 }
                 if let Some(cur) = self.current_index {
                     if cur > 0 {
@@ -903,19 +923,22 @@ impl AetherApp {
             }
             Message::SeekReleased => {
                 if let Some(target) = self.seeking_preview.take() {
+                    let task = self.on_history_seek(target);
                     self.audio.send(AudioCommand::SeekAbsolute(target));
                     self.clock.update_position(target);
                     self.mpris.emit_seeked(target);
                     self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(1400));
+                    return task;
                 }
                 Task::none()
             }
             Message::SeekAbsolute(secs) => {
+                let task = self.on_history_seek(secs);
                 self.audio.send(AudioCommand::SeekAbsolute(secs));
                 self.clock.update_position(secs);
                 self.mpris.emit_seeked(secs);
                 self.lyrics_settle_until = Some(Instant::now() + Duration::from_millis(1400));
-                Task::none()
+                task
             }
             Message::VolumeChanged(vol) => {
                 let v = vol.clamp(0.0, 1.0);
@@ -1043,6 +1066,29 @@ impl AetherApp {
                 }
                 Task::none()
             }
+            Message::PlaybackTrackingReady { video_id, session } => {
+                let should_fire = if let Some(tracker) = self.history_tracker.as_mut() {
+                    if tracker.video_id == video_id {
+                        tracker.session = session;
+                        if tracker.session.is_some()
+                            && !tracker.playback_ping_sent
+                            && tracker.last_pos_secs >= 1.5
+                        {
+                            Some(tracker.last_pos_secs)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(pos) = should_fire {
+                    return self.fire_playback_start_ping(pos);
+                }
+                Task::none()
+            }
             Message::AudioEvent(ev) => self.handle_audio_event(ev),
 
             // Lyrics & Animation
@@ -1108,6 +1154,43 @@ impl AetherApp {
             Message::ToggleAutoplayRadio(enabled) => {
                 self.settings.autoplay_radio = enabled;
                 self.save_settings();
+                Task::none()
+            }
+            Message::ToggleYtmHistorySync(enabled) => {
+                if !enabled {
+                    let task = self.flush_active_history(true);
+                    self.history_tracker = None;
+                    self.settings.ytm_history_sync = false;
+                    self.save_settings();
+                    return task;
+                }
+                self.settings.ytm_history_sync = true;
+                self.save_settings();
+                if self.history_tracker.is_none() && self.auth_store.ytm.is_some() {
+                    if let Some(track) = self.active_track().cloned() {
+                        let cur = self.clock.current_secs();
+                        self.history_tracker = Some(ActiveHistoryTracker {
+                            video_id: track.video_id.clone(),
+                            session: None,
+                            started_at: Instant::now(),
+                            playback_ping_sent: false,
+                            segment_start_secs: cur,
+                            last_pos_secs: cur,
+                            last_watchtime_ping_at: Instant::now(),
+                            final_sent: false,
+                        });
+                        let ytm = Arc::clone(&self.ytm);
+                        let vid = track.video_id;
+                        let vid_ret = vid.clone();
+                        return Task::perform(
+                            async move { ytm.fetch_playback_tracking(&vid).await.ok().flatten() },
+                            move |session| Message::PlaybackTrackingReady {
+                                video_id: vid_ret,
+                                session,
+                            },
+                        );
+                    }
+                }
                 Task::none()
             }
             Message::ToggleDynamicAccent(enabled) => {
@@ -1415,6 +1498,7 @@ impl AetherApp {
                 if let Some(cancel) = self.ytm_oauth_cancel.take() {
                     cancel.store(true, Ordering::Relaxed);
                 }
+                self.history_tracker = None;
                 self.ytm_device_pending = None;
                 self.ytm_connecting = false;
                 self.auth_store.ytm = None;
@@ -1843,12 +1927,16 @@ impl AetherApp {
             }
             Message::WindowToggleMaximize => window::oldest().and_then(window::toggle_maximize),
             Message::WindowClose => {
+                let flush = self.flush_active_history(true);
+                self.history_tracker = None;
                 self.audio.send(AudioCommand::Shutdown);
-                window::oldest().and_then(window::close)
+                Task::batch([flush, window::oldest().and_then(window::close)])
             }
             Message::CloseRequested(id) => {
+                let flush = self.flush_active_history(true);
+                self.history_tracker = None;
                 self.audio.send(AudioCommand::Shutdown);
-                window::close(id)
+                Task::batch([flush, window::close(id)])
             }
             Message::KeyEvent(ke) => self.handle_key_event(ke),
             Message::MprisCommand(cmd) => self.handle_mpris_command(cmd),
@@ -2342,6 +2430,11 @@ impl AetherApp {
     }
 
     fn on_track_activated(&mut self, track: &Track) -> Vec<Task<Message>> {
+        let mut tasks = Vec::new();
+        let prev_flush = self.flush_active_history(true);
+        self.history_tracker = None;
+        tasks.push(prev_flush);
+
         let _ = self.db.record_recent_track(track);
         self.recent_tracks = self.db.list_recent_tracks(12).unwrap_or_default();
         self.cached_bytes = self.audio_cache.total_size_bytes();
@@ -2355,10 +2448,33 @@ impl AetherApp {
 
         self.sync_mpris(true);
 
-        let mut tasks = Vec::new();
         if let Some(url) = &track.thumbnail_url {
             tasks.push(self.enqueue_thumbs(vec![url.clone()], ThumbSize::Large600));
             tasks.push(self.enqueue_thumbs(vec![url.clone()], ThumbSize::Small256));
+        }
+
+        // Start YouTube Music History & Recap telemetry session
+        if self.settings.ytm_history_sync && self.auth_store.ytm.is_some() {
+            self.history_tracker = Some(ActiveHistoryTracker {
+                video_id: track.video_id.clone(),
+                session: None,
+                started_at: Instant::now(),
+                playback_ping_sent: false,
+                segment_start_secs: 0.0,
+                last_pos_secs: 0.0,
+                last_watchtime_ping_at: Instant::now(),
+                final_sent: false,
+            });
+            let ytm = Arc::clone(&self.ytm);
+            let vid_track = track.video_id.clone();
+            let vid_ret = track.video_id.clone();
+            tasks.push(Task::perform(
+                async move { ytm.fetch_playback_tracking(&vid_track).await.ok().flatten() },
+                move |session| Message::PlaybackTrackingReady {
+                    video_id: vid_ret,
+                    session,
+                },
+            ));
         }
 
         // Fetch Apple Music / LRCLIB / YTM lyrics
@@ -2435,6 +2551,39 @@ impl AetherApp {
                 self.clock.sync_from_audio(pos);
                 self.mpris.update_position_silent(pos);
 
+                let mut tasks = Vec::new();
+                let active_vid = self
+                    .current_index
+                    .and_then(|idx| self.queue.get(idx))
+                    .map(|t| t.video_id.as_str());
+                let (should_start, should_periodic_flush) =
+                    if let Some(tracker) = self.history_tracker.as_mut() {
+                        let is_active = active_vid == Some(tracker.video_id.as_str());
+                        if is_active {
+                            tracker.last_pos_secs = pos;
+                            let start = self.clock.is_playing
+                                && !tracker.playback_ping_sent
+                                && tracker.session.is_some()
+                                && pos >= 1.5;
+                            let periodic = self.clock.is_playing
+                                && tracker.playback_ping_sent
+                                && !tracker.final_sent
+                                && tracker.last_watchtime_ping_at.elapsed()
+                                    >= Duration::from_secs(30)
+                                && pos - tracker.segment_start_secs >= 1.0;
+                            (start, periodic)
+                        } else {
+                            (false, false)
+                        }
+                    } else {
+                        (false, false)
+                    };
+                if should_start {
+                    tasks.push(self.fire_playback_start_ping(pos));
+                } else if should_periodic_flush {
+                    tasks.push(self.flush_active_history(false));
+                }
+
                 // SponsorBlock auto-skip check
                 if self.settings.sponsorblock_enabled && !self.sponsor_segments.is_empty() {
                     for (idx, seg) in self.sponsor_segments.iter().enumerate() {
@@ -2445,6 +2594,7 @@ impl AetherApp {
                             self.skipped_segments.insert(idx);
                             let target = seg.end_secs;
                             let cat = seg.category.clone();
+                            tasks.push(self.on_history_seek(target));
                             self.audio.send(AudioCommand::SeekAbsolute(target));
                             self.clock.update_position(target);
                             self.mpris.emit_seeked(target);
@@ -2471,7 +2621,7 @@ impl AetherApp {
                                     let quality = self.settings.audio_quality;
                                     let ytm = Arc::clone(&self.ytm);
                                     let cache = Arc::clone(&self.audio_cache);
-                                    return Task::perform(
+                                    tasks.push(Task::perform(
                                         async move {
                                             if let Some(p) = cache.lookup_cached_file(&next_vid) {
                                                 return Ok(ResolvedTarget::CachedFile(p));
@@ -2491,13 +2641,17 @@ impl AetherApp {
                                             video_id: next_track.video_id.clone(),
                                             result,
                                         },
-                                    );
+                                    ));
                                 }
                             }
                         }
                     }
                 }
-                Task::none()
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
             }
             AudioEvent::Duration(dur) => {
                 self.clock.duration_secs = dur;
@@ -2506,8 +2660,16 @@ impl AetherApp {
             }
             AudioEvent::Paused(paused) => {
                 self.clock.set_playing(!paused);
+                let task = if paused {
+                    self.flush_active_history(false)
+                } else {
+                    if let Some(tracker) = self.history_tracker.as_mut() {
+                        tracker.last_watchtime_ping_at = Instant::now();
+                    }
+                    Task::none()
+                };
                 self.sync_mpris(false);
-                Task::none()
+                task
             }
             AudioEvent::Buffering(buf) => {
                 self.clock.set_buffering(buf);
@@ -2522,6 +2684,11 @@ impl AetherApp {
             AudioEvent::TrackEnded { eof } => {
                 if !eof {
                     return Task::none();
+                }
+                if let Some(tracker) = self.history_tracker.as_mut() {
+                    if self.clock.duration_secs > tracker.last_pos_secs {
+                        tracker.last_pos_secs = self.clock.duration_secs;
+                    }
                 }
                 if self.repeat == RepeatMode::One {
                     if let Some(idx) = self.current_index {
@@ -2542,9 +2709,11 @@ impl AetherApp {
                     }
                     return self.play_index(next_idx);
                 }
+                let flush = self.flush_active_history(true);
+                self.history_tracker = None;
                 self.clock.set_playing(false);
                 self.sync_mpris(false);
-                Task::none()
+                flush
             }
             AudioEvent::Error(err) => {
                 self.clock.set_playing(false);
@@ -2684,10 +2853,12 @@ impl AetherApp {
             }
             MprisCommand::PlayPause => self.update(Message::TogglePlayPause),
             MprisCommand::Stop => {
+                let flush = self.flush_active_history(true);
+                self.history_tracker = None;
                 self.audio.send(AudioCommand::Stop);
                 self.clock.set_playing(false);
                 self.sync_mpris(false);
-                Task::none()
+                flush
             }
             MprisCommand::Next => self.update(Message::NextTrack),
             MprisCommand::Previous => self.update(Message::PrevTrack),
@@ -2790,6 +2961,105 @@ impl AetherApp {
         } else {
             Task::batch(tasks)
         }
+    }
+
+    fn fire_playback_start_ping(&mut self, cmt_secs: f64) -> Task<Message> {
+        if !self.settings.ytm_history_sync || self.auth_store.ytm.is_none() {
+            return Task::none();
+        }
+        let Some(tracker) = self.history_tracker.as_mut() else {
+            return Task::none();
+        };
+        if tracker.playback_ping_sent {
+            return Task::none();
+        }
+        let Some(session) = tracker.session.clone() else {
+            return Task::none();
+        };
+        tracker.playback_ping_sent = true;
+        tracker.last_watchtime_ping_at = Instant::now();
+        let ytm = Arc::clone(&self.ytm);
+        let volume_pct = (self.settings.volume * 100.0).round().clamp(0.0, 100.0) as u8;
+        let muted = self.muted;
+        Task::perform(
+            async move {
+                if let Err(err) = ytm
+                    .report_playback_start(&session, cmt_secs, volume_pct, muted)
+                    .await
+                {
+                    tracing::debug!("YTM playback start telemetry failed: {err}");
+                }
+            },
+            |_| Message::Noop,
+        )
+    }
+
+    fn flush_active_history(&mut self, is_final: bool) -> Task<Message> {
+        if !self.settings.ytm_history_sync || self.auth_store.ytm.is_none() {
+            return Task::none();
+        }
+        let Some(tracker) = self.history_tracker.as_mut() else {
+            return Task::none();
+        };
+        if tracker.final_sent {
+            return Task::none();
+        }
+        let Some(session) = tracker.session.clone() else {
+            return Task::none();
+        };
+        if !tracker.playback_ping_sent {
+            if is_final {
+                tracker.final_sent = true;
+            }
+            return Task::none();
+        }
+
+        let st_secs = tracker.segment_start_secs.max(0.0);
+        let et_secs = tracker.last_pos_secs.max(st_secs);
+        tracker.segment_start_secs = et_secs;
+        tracker.last_watchtime_ping_at = Instant::now();
+        if is_final {
+            tracker.final_sent = true;
+        }
+
+        if et_secs - st_secs < 0.5 {
+            return Task::none();
+        }
+
+        let rt_secs = tracker.started_at.elapsed().as_secs_f64();
+        let playing = self.clock.is_playing && !is_final;
+        let ytm = Arc::clone(&self.ytm);
+        let volume_pct = (self.settings.volume * 100.0).round().clamp(0.0, 100.0) as u8;
+        let muted = self.muted;
+        Task::perform(
+            async move {
+                if let Err(err) = ytm
+                    .report_watchtime(
+                        &session, st_secs, et_secs, et_secs, rt_secs, playing, is_final,
+                        volume_pct, muted,
+                    )
+                    .await
+                {
+                    tracing::debug!("YTM watchtime telemetry failed: {err}");
+                }
+            },
+            |_| Message::Noop,
+        )
+    }
+
+    fn on_history_seek(&mut self, target_secs: f64) -> Task<Message> {
+        let task = self.flush_active_history(false);
+        if let Some(tracker) = self.history_tracker.as_mut() {
+            let clamped = if self.clock.duration_secs > 0.0 {
+                target_secs.clamp(0.0, self.clock.duration_secs)
+            } else {
+                target_secs.max(0.0)
+            };
+            tracker.segment_start_secs = clamped;
+            tracker.last_pos_secs = clamped;
+            tracker.last_watchtime_ping_at = Instant::now();
+        }
+        task
     }
 }
 

@@ -665,6 +665,14 @@ pub fn view<'a>(
                 Message::ToggleAutoplayRadio,
                 pal,
             ),
+            divider(pal),
+            toggle_row(
+                "Sync History to YouTube Music (Recap)",
+                "Report playback and listening time to your Google / YouTube Music history so Recap stays accurate.",
+                settings.ytm_history_sync,
+                Message::ToggleYtmHistorySync,
+                pal,
+            ),
         ]
         .spacing(14),
         pal,

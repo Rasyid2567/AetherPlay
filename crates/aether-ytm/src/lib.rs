@@ -2,6 +2,7 @@ pub mod auth;
 pub mod browse;
 pub mod client;
 pub mod google_oauth;
+pub mod history;
 pub mod library;
 pub mod parser;
 pub mod sponsorblock;
@@ -11,6 +12,7 @@ pub mod stream;
 pub use auth::{parse_ytm_cookie_input, ParsedYtmAuth};
 pub use browse::{YtmLyricsLine, YtmRawLyrics};
 pub use client::{AuthHeaders, YtmClient};
+pub use history::PlaybackTrackingSession;
 pub use google_oauth::{
     build_google_desktop_auth_url, find_downloaded_google_client_json, open_url_in_browser,
     parse_google_client_json, poll_google_device_token, refresh_google_oauth_token,

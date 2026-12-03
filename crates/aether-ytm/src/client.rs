@@ -502,4 +502,70 @@ impl YtmClient {
         }
         Ok(val)
     }
+
+    /// Sends an authenticated GET request with active YouTube Music session headers
+    /// (OAuth 2.0 Bearer + auto-refresh or browser cookie `SAPISIDHASH`), used for
+    /// playback/watchtime history pings (`s.youtube.com/api/stats/...`).
+    pub(crate) async fn get_with_ytm_auth(&self, url: &str) -> Result<u16> {
+        let oauth_token = self.ensure_fresh_oauth_token_string().await;
+        let (oauth_type, cookie, sapisid, authuser, static_auth) = {
+            let guard = self.auth.read().ok();
+            let oauth_t = guard
+                .as_ref()
+                .and_then(|g| g.oauth.as_ref().map(|o| o.token_type.clone()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Bearer".to_string());
+            let ck = guard.as_ref().and_then(|g| g.cookie.clone());
+            let sp = guard.as_ref().and_then(|g| g.sapisid.clone());
+            let au = guard
+                .as_ref()
+                .and_then(|g| g.x_goog_authuser.clone())
+                .unwrap_or_else(|| "0".to_string());
+            let st = guard.as_ref().and_then(|g| g.authorization.clone());
+            (oauth_t, ck, sp, au, st)
+        };
+
+        let vd = self.cached_visitor_data();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut req = self
+            .http
+            .get(url)
+            .header("User-Agent", PROFILE_WEB_REMIX.user_agent)
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/");
+
+        if let Some(vd) = &vd {
+            req = req.header("X-Goog-Visitor-Id", vd);
+        }
+
+        if let Some(token) = oauth_token {
+            req = req
+                .header("Authorization", format!("{oauth_type} {token}"))
+                .header("X-Goog-Request-Time", ts.to_string())
+                .header("Cookie", "SOCS=CAI");
+        } else if let Some(ck) = cookie {
+            req = req
+                .header("Cookie", ck)
+                .header("X-Origin", "https://music.youtube.com")
+                .header("X-Goog-AuthUser", authuser);
+            if let Some(sp) = sapisid {
+                req = req.header(
+                    "Authorization",
+                    compute_sapisidhash(&sp, "https://music.youtube.com", ts),
+                );
+            } else if let Some(auth) = static_auth {
+                req = req.header("Authorization", auth);
+            }
+        }
+
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("Tracking GET failed: {url}"))?;
+        Ok(resp.status().as_u16())
+    }
 }

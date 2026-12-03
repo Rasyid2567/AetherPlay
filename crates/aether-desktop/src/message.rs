@@ -7,7 +7,7 @@ use aether_core::{
     YtmLibrarySnapshot,
 };
 use aether_lyrics::LyricsDocument;
-use aether_ytm::{GoogleDeviceCode, GoogleOAuthFlow, ImportEvent};
+use aether_ytm::{GoogleDeviceCode, GoogleOAuthFlow, ImportEvent, PlaybackTrackingSession};
 use iced::{keyboard, window, Size};
 
 use crate::mpris::MprisCommand;
@@ -112,6 +112,10 @@ pub enum Message {
         video_id: String,
         segments: Vec<SponsorSegment>,
     },
+    PlaybackTrackingReady {
+        video_id: String,
+        session: Option<PlaybackTrackingSession>,
+    },
     AudioEvent(AudioEvent),
 
     // Lyrics
@@ -134,6 +138,7 @@ pub enum Message {
     SetAudioQuality(AudioQuality),
     ToggleSponsorBlock(bool),
     ToggleAutoplayRadio(bool),
+    ToggleYtmHistorySync(bool),
     ToggleDynamicAccent(bool),
     ToggleLyricsLowPower(bool),
     ToggleLyricsRomanization(bool),
