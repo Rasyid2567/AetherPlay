@@ -135,6 +135,7 @@ impl Database {
                 video_id TEXT PRIMARY KEY,
                 offset_ms INTEGER NOT NULL,
                 is_auto INTEGER NOT NULL DEFAULT 0,
+                sync_method TEXT NOT NULL DEFAULT 'manual',
                 updated_at INTEGER NOT NULL
             );
             "#,
@@ -152,6 +153,21 @@ impl Database {
                 "ALTER TABLE lyrics_offsets ADD COLUMN is_auto INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+
+        // One-time cleanup of legacy RMS-DSP auto-offsets when upgrading to sync_method tracking.
+        let has_sync_method = {
+            let mut stmt = conn.prepare("PRAGMA table_info(lyrics_offsets)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let found = cols.filter_map(|c| c.ok()).any(|c| c == "sync_method");
+            found
+        };
+        if !has_sync_method {
+            conn.execute(
+                "ALTER TABLE lyrics_offsets ADD COLUMN sync_method TEXT NOT NULL DEFAULT 'manual'",
+                [],
+            )?;
+            conn.execute("DELETE FROM lyrics_offsets WHERE is_auto = 1", [])?;
         }
         Ok(())
     }

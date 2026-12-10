@@ -1185,43 +1185,94 @@ impl AetherApp {
                 manual,
                 result,
             } => {
+                let is_active =
+                    self.active_track().map(|t| t.video_id.as_str()) == Some(video_id.as_str());
+
+                if result.origin == AutoSyncOrigin::Unavailable {
+                    if is_active {
+                        self.lyrics_auto_syncing = false;
+                        if manual {
+                            let msg = result
+                                .note
+                                .as_deref()
+                                .unwrap_or("AI Sync unavailable for this track");
+                            self.show_toast(msg);
+                        }
+                    }
+                    return Task::none();
+                }
+
+                // Never overwrite manual offset on background auto-sync; skip saving empty background no-ops.
                 let existing_is_manual = self
                     .db
                     .get_lyrics_offset_entry(&video_id)
                     .ok()
                     .flatten()
                     .is_some_and(|e| !e.is_auto);
-                if manual || !existing_is_manual {
+                let should_persist = (manual || !existing_is_manual)
+                    && (manual
+                        || result.origin == AutoSyncOrigin::YtmReference
+                        || result.matched_lines > 0);
+
+                let mut retimed_doc = result.retimed_doc;
+                if let Some(ref mut new_doc) = retimed_doc {
+                    aether_lyrics::romanize_document(new_doc);
+                    if should_persist {
+                        if let Ok(json) = serde_json::to_string(new_doc) {
+                            let _ = self.db.put_lyrics(
+                                &video_id,
+                                new_doc.sync_level.badge(),
+                                &new_doc.provider,
+                                &json,
+                            );
+                        }
+                    }
+                }
+
+                if should_persist {
                     let _ = self
                         .db
                         .set_lyrics_offset_entry(&video_id, result.offset_ms, true);
                 }
 
-                if self.active_track().map(|t| t.video_id.as_str()) == Some(video_id.as_str()) {
+                if is_active {
                     self.lyrics_auto_syncing = false;
                     if manual || !self.lyrics_manual_touched {
-                        self.lyrics_offset_ms = result.offset_ms;
-                        self.lyrics_offset_has_saved = true;
+                        if let Some(new_doc) = retimed_doc {
+                            self.active_lyrics = Some(new_doc);
+                            self.lyrics_offset_ms = 0;
+                            self.lyrics_resync_gen = self.lyrics_resync_gen.wrapping_add(1);
+                        } else {
+                            self.lyrics_offset_ms = result.offset_ms;
+                        }
+                        if should_persist {
+                            self.lyrics_offset_has_saved = true;
+                        }
                         self.lyrics_settle_until =
                             Some(Instant::now() + Duration::from_millis(1200));
+
                         match result.origin {
                             AutoSyncOrigin::YtmReference => {
                                 let secs = result.offset_ms as f64 / 1000.0;
+                                self.show_toast(&format!("Auto-synced ({secs:+.2}s · YTM ref)"));
+                            }
+                            AutoSyncOrigin::WhisperOffset => {
+                                let secs = result.offset_ms as f64 / 1000.0;
+                                let m = result.matched_lines;
                                 self.show_toast(&format!(
-                                    "Auto-synced lyrics ({secs:+.2}s · YTM ref)"
+                                    "Whisper synced ({secs:+.2}s · {m} lines)"
                                 ));
                             }
-                            AutoSyncOrigin::VocalAudio => {
-                                let secs = result.offset_ms as f64 / 1000.0;
-                                self.show_toast(&format!(
-                                    "Auto-synced lyrics ({secs:+.2}s · Vocal DSP)"
-                                ));
+                            AutoSyncOrigin::WhisperRetimed => {
+                                let m = result.matched_lines;
+                                self.show_toast(&format!("Whisper re-timed {m} lines"));
                             }
                             AutoSyncOrigin::AlreadyAligned => {
                                 if manual {
-                                    self.show_toast("Lyrics already aligned with audio");
+                                    self.show_toast("Lyrics already aligned with vocals (Whisper)");
                                 }
                             }
+                            AutoSyncOrigin::Unavailable => {}
                         }
                     }
                 }
@@ -3231,15 +3282,18 @@ impl AetherApp {
         let Some(doc) = self.active_lyrics.clone() else {
             return Task::none();
         };
-        if doc.sync_level == SyncLevel::Plain || doc.lines.len() < 3 {
+        if doc.lines.len() < 3 {
             return Task::none();
         }
-        if !manual
-            && (!self.settings.lyrics_auto_sync
+        if !manual {
+            if !self.settings.lyrics_auto_sync
                 || self.lyrics_offset_has_saved
-                || self.active_audio_source.is_none())
-        {
-            return Task::none();
+                || doc.sync_level == SyncLevel::Plain
+                || doc.provider == "YouTube Music"
+                || self.active_audio_source.is_none()
+            {
+                return Task::none();
+            }
         }
 
         let audio_src = self
@@ -3247,6 +3301,18 @@ impl AetherApp {
             .lookup_cached_file(&track.video_id)
             .map(AudioSyncSource::LocalFile)
             .or_else(|| self.active_audio_source.clone());
+
+        if manual
+            && audio_src.is_none()
+            && (doc.sync_level == SyncLevel::Plain || doc.provider == "YouTube Music")
+        {
+            self.show_toast("Audio stream not ready yet");
+            return Task::none();
+        }
+
+        if manual {
+            self.show_toast("Running local Whisper AI sync...");
+        }
 
         self.lyrics_auto_syncing = true;
         let lyrics_svc = Arc::clone(&self.lyrics_svc);

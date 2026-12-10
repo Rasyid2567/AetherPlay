@@ -707,7 +707,7 @@ pub fn view<'a>(
             divider(pal),
             toggle_row(
                 "Auto-Sync Lyrics to Audio",
-                "Automatically align synced lyrics to the track's vocal timing using YouTube reference & audio analysis.",
+                "Automatically align external lyrics via YouTube Music timed reference (use AI Sync button in Lyrics for local Whisper audio alignment).",
                 settings.lyrics_auto_sync,
                 Message::ToggleLyricsAutoSync,
                 pal,

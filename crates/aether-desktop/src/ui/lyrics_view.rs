@@ -93,44 +93,53 @@ pub fn view<'a>(
         space().width(Length::Shrink).into()
     };
 
-    let show_sync = lyrics
+    let has_lyrics = lyrics.is_some();
+    let show_offset_controls = lyrics
         .map(|d| d.sync_level != SyncLevel::Plain)
         .unwrap_or(false);
     let mut top_row = row![left_top, space().width(Length::Fill)];
-    if show_sync {
-        let sync_label = if lyrics_offset_ms == 0 {
-            "Sync 0.0s".to_string()
-        } else {
-            format!("Sync {:+.2}s", lyrics_offset_ms as f64 / 1000.0)
-        };
-        let sync_group = row![
-            button(
-                text(if lyrics_auto_syncing {
-                    "Syncing..."
-                } else {
-                    "Auto"
-                })
-                .size(11)
-                .font(theme::font_semibold()),
-            )
-            .padding([6, 10])
-            .style(lyrics_glass_pill(lyrics_auto_syncing))
-            .on_press_maybe((!lyrics_auto_syncing).then_some(Message::TriggerLyricsAutoSync)),
-            button(text("-").size(12).font(theme::font_semibold()))
-                .padding([6, 10])
-                .style(lyrics_glass_pill(false))
-                .on_press(Message::AdjustLyricsOffsetMs(-250)),
-            button(text(sync_label).size(11).font(theme::font_semibold()))
-                .padding([6, 10])
-                .style(lyrics_glass_pill(lyrics_offset_ms != 0))
-                .on_press(Message::ResetLyricsOffset),
-            button(text("+").size(12).font(theme::font_semibold()))
-                .padding([6, 10])
-                .style(lyrics_glass_pill(false))
-                .on_press(Message::AdjustLyricsOffsetMs(250)),
-        ]
+    if has_lyrics {
+        let mut sync_group = row![button(
+            text(if lyrics_auto_syncing {
+                "Syncing..."
+            } else {
+                "AI Sync"
+            })
+            .size(11)
+            .font(theme::font_semibold()),
+        )
+        .padding([6, 10])
+        .style(lyrics_glass_pill(lyrics_auto_syncing))
+        .on_press_maybe((!lyrics_auto_syncing).then_some(Message::TriggerLyricsAutoSync)),]
         .spacing(4)
         .align_y(Alignment::Center);
+
+        if show_offset_controls {
+            let sync_label = if lyrics_offset_ms == 0 {
+                "Sync 0.0s".to_string()
+            } else {
+                format!("Sync {:+.2}s", lyrics_offset_ms as f64 / 1000.0)
+            };
+            sync_group = sync_group
+                .push(
+                    button(text("-").size(12).font(theme::font_semibold()))
+                        .padding([6, 10])
+                        .style(lyrics_glass_pill(false))
+                        .on_press(Message::AdjustLyricsOffsetMs(-250)),
+                )
+                .push(
+                    button(text(sync_label).size(11).font(theme::font_semibold()))
+                        .padding([6, 10])
+                        .style(lyrics_glass_pill(lyrics_offset_ms != 0))
+                        .on_press(Message::ResetLyricsOffset),
+                )
+                .push(
+                    button(text("+").size(12).font(theme::font_semibold()))
+                        .padding([6, 10])
+                        .style(lyrics_glass_pill(false))
+                        .on_press(Message::AdjustLyricsOffsetMs(250)),
+                );
+        }
         top_row = top_row.push(sync_group);
     }
     let top_actions = top_row

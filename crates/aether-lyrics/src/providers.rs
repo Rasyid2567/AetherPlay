@@ -262,9 +262,9 @@ impl LyricsService {
         get_fallback
     }
 
-    /// Runs the 2-stage auto-alignment pipeline for synced lyrics:
-    /// 1) YouTube Music `video_id`-locked timed reference anchor,
-    /// 2) `ffmpeg` center-channel vocal DSP energy + onset cross-correlation.
+    /// Runs the 2-stage audio-to-lyrics alignment pipeline:
+    /// - Background automatic (`!manual_trigger`): Stage 1 YTM `video_id`-locked timed reference only (0% CPU).
+    /// - Manual (`manual_trigger`): Stage 1 YTM reference if available, else local `faster-whisper` word alignment.
     pub async fn auto_align_lyrics(
         &self,
         video_id: &str,
@@ -273,20 +273,23 @@ impl LyricsService {
         manual_trigger: bool,
     ) -> crate::sync::AutoSyncResult {
         use crate::sync::{
-            align_lyrics_to_envelope, align_with_ytm_reference, extract_vocal_envelope_ffmpeg,
-            AutoSyncOrigin, AutoSyncResult,
+            align_lyrics_with_whisper_words, align_with_ytm_reference, AutoSyncOrigin,
+            AutoSyncResult,
         };
 
-        if doc.sync_level == SyncLevel::Plain || doc.lines.len() < 3 {
+        if doc.lines.len() < 3 {
             return AutoSyncResult {
                 offset_ms: 0,
-                origin: AutoSyncOrigin::AlreadyAligned,
+                origin: AutoSyncOrigin::Unavailable,
                 confidence: 0.0,
+                matched_lines: 0,
+                retimed_doc: None,
+                note: Some("Too few lyric lines to align".to_string()),
             };
         }
 
-        // Stage 1: YTM reference anchor (fast, zero audio decode) unless lyrics came from YTM itself.
-        if doc.provider != "YouTube Music" {
+        // Stage 1: YTM reference anchor (instant, zero CPU) for external synced lyrics.
+        if doc.sync_level != SyncLevel::Plain && doc.provider != "YouTube Music" {
             if let Ok(Some(YtmRawLyrics::Timed(ytm_lines))) =
                 self.ytm.fetch_ytm_lyrics(video_id).await
             {
@@ -301,23 +304,48 @@ impl LyricsService {
             }
         }
 
-        // Stage 2: Vocal-band DSP cross-correlation via ffmpeg bandpass + Mid-Side suppression.
-        if let Some(src) = audio_source {
-            match extract_vocal_envelope_ffmpeg(src).await {
-                Ok(env) => {
-                    let max_lag_ms = if manual_trigger { 10_000 } else { 6_000 };
-                    return align_lyrics_to_envelope(doc, &env, 50, max_lag_ms, manual_trigger);
-                }
-                Err(err) => {
-                    tracing::debug!("Vocal DSP auto-sync skipped for {video_id}: {err}");
-                }
-            }
+        // Never run Whisper automatically in the background on every track skip.
+        if !manual_trigger {
+            return AutoSyncResult {
+                offset_ms: 0,
+                origin: AutoSyncOrigin::AlreadyAligned,
+                confidence: 0.0,
+                matched_lines: 0,
+                retimed_doc: None,
+                note: None,
+            };
         }
 
-        AutoSyncResult {
-            offset_ms: 0,
-            origin: AutoSyncOrigin::AlreadyAligned,
-            confidence: 0.0,
+        // Stage 2: Out-of-process local faster-whisper word alignment.
+        let Some(src) = audio_source else {
+            return AutoSyncResult {
+                offset_ms: 0,
+                origin: AutoSyncOrigin::Unavailable,
+                confidence: 0.0,
+                matched_lines: 0,
+                retimed_doc: None,
+                note: Some("Audio stream not ready yet".to_string()),
+            };
+        };
+
+        let max_secs = if doc.sync_level == SyncLevel::Plain {
+            300
+        } else {
+            90
+        };
+        match crate::whisper::transcribe_audio_with_whisper(src, max_secs).await {
+            Ok(words) => align_lyrics_with_whisper_words(doc, &words),
+            Err(err) => {
+                tracing::warn!("Whisper AI sync failed for {video_id}: {err}");
+                AutoSyncResult {
+                    offset_ms: 0,
+                    origin: AutoSyncOrigin::Unavailable,
+                    confidence: 0.0,
+                    matched_lines: 0,
+                    retimed_doc: None,
+                    note: Some(format!("AI Sync failed: {err}")),
+                }
+            }
         }
     }
 }
