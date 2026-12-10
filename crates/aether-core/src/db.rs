@@ -169,6 +169,21 @@ impl Database {
             )?;
             conn.execute("DELETE FROM lyrics_offsets WHERE is_auto = 1", [])?;
         }
+
+        // Remove any previously Whisper-warped Word/Syllable synced cache entries so
+        // pristine provider timestamps are re-fetched cleanly.
+        conn.execute(
+            "DELETE FROM lyrics_offsets WHERE video_id IN (
+                SELECT video_id FROM lyrics_cache
+                WHERE provider LIKE '% · Whisper' AND sync_level IN ('Word Sync', 'Syllable Sync')
+            )",
+            [],
+        )?;
+        conn.execute(
+            "DELETE FROM lyrics_cache
+             WHERE provider LIKE '% · Whisper' AND sync_level IN ('Word Sync', 'Syllable Sync')",
+            [],
+        )?;
         Ok(())
     }
 

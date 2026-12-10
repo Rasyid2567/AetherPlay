@@ -120,6 +120,7 @@ pub fn align_with_ytm_reference(
 struct CleanWhisperWord {
     eff_start_ms: u64,
     end_ms: u64,
+    was_stretched: bool,
     norm: String,
 }
 
@@ -127,6 +128,7 @@ struct CleanWhisperWord {
 struct LyricToken {
     line_idx: usize,
     word_idx_in_line: usize,
+    doc_start_ms: Option<u64>,
     norm: String,
 }
 
@@ -137,6 +139,8 @@ struct LineAnchor {
 }
 
 /// Stage 2: Fuzzy monotonic alignment of `faster-whisper` word timestamps against lyric lines.
+/// For already-synced lyrics (`Word`, `Syllable`, `Line`), always preserves studio relative timing
+/// and computes a single robust global `offset_ms` without warping individual lines.
 pub fn align_lyrics_with_whisper_words(
     doc: &LyricsDocument,
     raw_words: &[WhisperWord],
@@ -153,6 +157,64 @@ pub fn align_lyrics_with_whisper_words(
         };
     }
 
+    let cw_slice = if cw.len() > 1600 { &cw[..1600] } else { &cw };
+
+    // Case B1: Word/Syllable-synced lyrics -> coalesce syllables into word tokens with exact
+    // studio `start_ms` and align via word-level consensus cluster.
+    let has_word_spans = doc.sync_level != SyncLevel::Plain
+        && doc.lines.iter().any(|l| !l.words.is_empty());
+    if has_word_spans {
+        let word_tokens = build_doc_word_tokens(doc, 900);
+        if word_tokens.len() >= 10 {
+            let matched = monotonic_word_dp(&word_tokens, cw_slice);
+            let mut word_deltas: Vec<i64> = Vec::new();
+            let mut matched_lines_set: HashSet<usize> = HashSet::new();
+            for (tok_idx, w_idx, sim) in matched {
+                let ww = &cw_slice[w_idx];
+                if ww.was_stretched || sim < 0.75 {
+                    continue;
+                }
+                let tok = &word_tokens[tok_idx];
+                let Some(doc_ms) = tok.doc_start_ms else {
+                    continue;
+                };
+                let delta = doc_ms as i64 - ww.eff_start_ms as i64;
+                if delta.abs() <= 20_000 {
+                    word_deltas.push(delta);
+                    matched_lines_set.insert(tok.line_idx);
+                }
+            }
+
+            if word_deltas.len() >= 10 && matched_lines_set.len() >= 3 {
+                if let Some((inliers, median, mad)) = consensus_cluster(&word_deltas, 500) {
+                    if inliers >= 8 && inliers * 2 >= word_deltas.len() && mad <= 350 {
+                        let rounded =
+                            ((median as f64 / 50.0).round() as i64 * 50).clamp(-20_000, 20_000);
+                        let conf = (inliers as f32 / word_deltas.len() as f32).clamp(0.6, 0.99);
+                        if rounded.abs() < 300 {
+                            return AutoSyncResult {
+                                offset_ms: 0,
+                                origin: AutoSyncOrigin::AlreadyAligned,
+                                confidence: conf,
+                                matched_lines: matched_lines_set.len(),
+                                retimed_doc: None,
+                                note: None,
+                            };
+                        }
+                        return AutoSyncResult {
+                            offset_ms: rounded,
+                            origin: AutoSyncOrigin::WhisperOffset,
+                            confidence: conf,
+                            matched_lines: matched_lines_set.len(),
+                            retimed_doc: None,
+                            note: None,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     // Flatten lyric lines into normalized word tokens (capped at 900 for bounded DP cost).
     let mut tokens: Vec<LyricToken> = Vec::new();
     let mut line_word_counts: Vec<usize> = vec![0; doc.lines.len()];
@@ -166,6 +228,7 @@ pub fn align_lyrics_with_whisper_words(
             tokens.push(LyricToken {
                 line_idx,
                 word_idx_in_line: w_idx,
+                doc_start_ms: None,
                 norm,
             });
         }
@@ -185,7 +248,6 @@ pub fn align_lyrics_with_whisper_words(
         };
     }
 
-    let cw_slice = if cw.len() > 1600 { &cw[..1600] } else { &cw };
     let matched_pairs = monotonic_word_dp(&tokens, cw_slice);
 
     // Group matched word pairs by lyric line to build per-line audio anchors.
@@ -201,16 +263,21 @@ pub fn align_lyrics_with_whisper_words(
     let mut anchors: Vec<LineAnchor> = Vec::new();
     for (line_idx, matches) in by_line {
         let line_wc = line_word_counts[line_idx];
-        let accepted = matches.len() >= 2
-            || (matches.len() == 1 && line_wc <= 3 && {
-                let (w_in_line, _, sim) = matches[0];
-                let wlen = tokens
-                    .iter()
-                    .find(|t| t.line_idx == line_idx && t.word_idx_in_line == w_in_line)
-                    .map(|t| t.norm.chars().count())
-                    .unwrap_or(0);
-                wlen >= 5 && sim >= 0.85
-            });
+        let accepted = if doc.sync_level == SyncLevel::Plain {
+            matches.len() >= 2
+                || (matches.len() == 1 && line_wc <= 3 && {
+                    let (w_in_line, _, sim) = matches[0];
+                    let wlen = tokens
+                        .iter()
+                        .find(|t| t.line_idx == line_idx && t.word_idx_in_line == w_in_line)
+                        .map(|t| t.norm.chars().count())
+                        .unwrap_or(0);
+                    wlen >= 5 && sim >= 0.85
+                })
+        } else {
+            // For already-synced lyrics, require >= 2 matched words per line to avoid noisy 1-word hits.
+            matches.len() >= 2
+        };
         if !accepted {
             continue;
         }
@@ -277,7 +344,7 @@ pub fn align_lyrics_with_whisper_words(
         };
     }
 
-    // Case B: Synced lyrics -> prefer uniform offset, or piecewise re-time when drift varies.
+    // Case B2: Line-synced (or fallback) -> single robust global consensus offset; never warp lines.
     let valid: Vec<(LineAnchor, i64)> = mono_anchors
         .into_iter()
         .filter_map(|a| {
@@ -298,14 +365,15 @@ pub fn align_lyrics_with_whisper_words(
     }
 
     let deltas: Vec<i64> = valid.iter().map(|&(_, d)| d).collect();
-    if let Some((inliers, median, mad)) = consensus_cluster(&deltas, 400) {
-        if inliers * 10 >= valid.len() * 7 && mad <= 300 {
+    if let Some((inliers, median, mad)) = consensus_cluster(&deltas, 500) {
+        if inliers >= 4 && inliers * 2 >= valid.len() && mad <= 350 {
             let rounded = ((median as f64 / 50.0).round() as i64 * 50).clamp(-20_000, 20_000);
-            if rounded.abs() < 350 {
+            let conf = (inliers as f32 / valid.len() as f32).clamp(0.6, 0.99);
+            if rounded.abs() < 300 {
                 return AutoSyncResult {
                     offset_ms: 0,
                     origin: AutoSyncOrigin::AlreadyAligned,
-                    confidence: (inliers as f32 / valid.len() as f32).clamp(0.6, 0.99),
+                    confidence: conf,
                     matched_lines: inliers,
                     retimed_doc: None,
                     note: None,
@@ -314,45 +382,7 @@ pub fn align_lyrics_with_whisper_words(
             return AutoSyncResult {
                 offset_ms: rounded,
                 origin: AutoSyncOrigin::WhisperOffset,
-                confidence: (inliers as f32 / valid.len() as f32).clamp(0.6, 0.99),
-                matched_lines: inliers,
-                retimed_doc: None,
-                note: None,
-            };
-        }
-    }
-
-    // Non-uniform per-line drift (e.g. extended bridge / live edit): re-time piecewise linearly.
-    if valid.len() >= 6 {
-        let anchor_only: Vec<LineAnchor> = valid.iter().map(|&(a, _)| a).collect();
-        let retimed = retime_synced_doc_from_anchors(doc, &anchor_only);
-        return AutoSyncResult {
-            offset_ms: 0,
-            origin: AutoSyncOrigin::WhisperRetimed,
-            confidence: (anchor_only.len() as f32 / doc.lines.len().max(1) as f32).clamp(0.55, 0.95),
-            matched_lines: anchor_only.len(),
-            retimed_doc: Some(retimed),
-            note: None,
-        };
-    }
-
-    if let Some((inliers, median, mad)) = consensus_cluster(&deltas, 400) {
-        if inliers >= 4 && mad <= 350 {
-            let rounded = ((median as f64 / 50.0).round() as i64 * 50).clamp(-20_000, 20_000);
-            if rounded.abs() < 350 {
-                return AutoSyncResult {
-                    offset_ms: 0,
-                    origin: AutoSyncOrigin::AlreadyAligned,
-                    confidence: 0.7,
-                    matched_lines: inliers,
-                    retimed_doc: None,
-                    note: None,
-                };
-            }
-            return AutoSyncResult {
-                offset_ms: rounded,
-                origin: AutoSyncOrigin::WhisperOffset,
-                confidence: 0.7,
+                confidence: conf,
                 matched_lines: inliers,
                 retimed_doc: None,
                 note: None,
@@ -368,6 +398,50 @@ pub fn align_lyrics_with_whisper_words(
         retimed_doc: None,
         note: None,
     }
+}
+
+fn build_doc_word_tokens(doc: &LyricsDocument, cap: usize) -> Vec<LyricToken> {
+    let mut tokens = Vec::new();
+    for (line_idx, line) in doc.lines.iter().enumerate() {
+        let mut cur_norm = String::new();
+        let mut cur_start_ms = line.start_ms;
+        let mut prev_ended_with_space = true;
+        let mut word_idx_in_line = 0usize;
+
+        for (w_idx, w) in line.words.iter().enumerate() {
+            let starts_new = w_idx == 0 || prev_ended_with_space || w.text.starts_with(' ');
+            if starts_new && !cur_norm.is_empty() {
+                if tokens.len() >= cap {
+                    return tokens;
+                }
+                tokens.push(LyricToken {
+                    line_idx,
+                    word_idx_in_line,
+                    doc_start_ms: Some(cur_start_ms),
+                    norm: std::mem::take(&mut cur_norm),
+                });
+                word_idx_in_line += 1;
+            }
+            if starts_new || cur_norm.is_empty() {
+                cur_start_ms = w.start_ms;
+            }
+            cur_norm.push_str(&normalize_word(&w.text));
+            prev_ended_with_space = w.text.ends_with(' ');
+        }
+
+        if !cur_norm.is_empty() {
+            if tokens.len() >= cap {
+                return tokens;
+            }
+            tokens.push(LyricToken {
+                line_idx,
+                word_idx_in_line,
+                doc_start_ms: Some(cur_start_ms),
+                norm: cur_norm,
+            });
+        }
+    }
+    tokens
 }
 
 fn clean_whisper_words(raw_words: &[WhisperWord]) -> Vec<CleanWhisperWord> {
@@ -409,9 +483,9 @@ fn clean_whisper_words(raw_words: &[WhisperWord]) -> Vec<CleanWhisperWord> {
         }
         let prev_end = out.last().map(|p| p.end_ms);
         let dur = w.end_ms.saturating_sub(w.start_ms);
-        let eff_start_ms = if dur > 900
-            && prev_end.map_or(true, |pe| w.start_ms.saturating_sub(pe) >= 400)
-        {
+        let was_stretched = dur > 900
+            && prev_end.map_or(true, |pe| w.start_ms.saturating_sub(pe) >= 400);
+        let eff_start_ms = if was_stretched {
             w.end_ms.saturating_sub(550)
         } else {
             w.start_ms
@@ -419,6 +493,7 @@ fn clean_whisper_words(raw_words: &[WhisperWord]) -> Vec<CleanWhisperWord> {
         out.push(CleanWhisperWord {
             eff_start_ms,
             end_ms: w.end_ms.max(eff_start_ms),
+            was_stretched,
             norm,
         });
     }
@@ -552,68 +627,6 @@ fn build_plain_synced_doc(doc: &LyricsDocument, anchors: &[LineAnchor]) -> Lyric
 
     LyricsDocument {
         sync_level: SyncLevel::Line,
-        provider: if doc.provider.contains("Whisper") {
-            doc.provider.clone()
-        } else {
-            format!("{} · Whisper", doc.provider)
-        },
-        lines: out_lines,
-    }
-}
-
-fn retime_synced_doc_from_anchors(doc: &LyricsDocument, anchors: &[LineAnchor]) -> LyricsDocument {
-    let anchor_shifts: Vec<(usize, i64)> = anchors
-        .iter()
-        .map(|a| {
-            (
-                a.line_idx,
-                a.audio_start_ms as i64 - doc.lines[a.line_idx].start_ms as i64,
-            )
-        })
-        .collect();
-
-    let mut out_lines: Vec<LyricLine> = Vec::with_capacity(doc.lines.len());
-    for (i, orig) in doc.lines.iter().enumerate() {
-        let shift_ms = if i <= anchor_shifts[0].0 {
-            anchor_shifts[0].1
-        } else if i >= anchor_shifts[anchor_shifts.len() - 1].0 {
-            anchor_shifts[anchor_shifts.len() - 1].1
-        } else {
-            let pos = anchor_shifts.partition_point(|&(idx, _)| idx <= i);
-            let (l_idx, l_shift) = anchor_shifts[pos - 1];
-            if l_idx == i {
-                l_shift
-            } else {
-                let (r_idx, r_shift) = anchor_shifts[pos];
-                let frac = (i - l_idx) as f64 / (r_idx - l_idx).max(1) as f64;
-                (l_shift as f64 + frac * (r_shift - l_shift) as f64).round() as i64
-            }
-        };
-
-        let mut line = orig.clone();
-        line.start_ms = (line.start_ms as i64 + shift_ms).max(0) as u64;
-        line.end_ms = ((line.end_ms as i64 + shift_ms).max(0) as u64).max(line.start_ms + 250);
-        for w in &mut line.words {
-            w.start_ms = (w.start_ms as i64 + shift_ms).max(0) as u64;
-            w.end_ms = ((w.end_ms as i64 + shift_ms).max(0) as u64).max(w.start_ms + 30);
-        }
-        out_lines.push(line);
-    }
-
-    for i in 1..out_lines.len() {
-        if out_lines[i].start_ms < out_lines[i - 1].start_ms + 150 {
-            let bump = (out_lines[i - 1].start_ms + 150) - out_lines[i].start_ms;
-            out_lines[i].start_ms += bump;
-            out_lines[i].end_ms = out_lines[i].end_ms.max(out_lines[i].start_ms + 250);
-            for w in &mut out_lines[i].words {
-                w.start_ms += bump;
-                w.end_ms = w.end_ms.max(w.start_ms + 30);
-            }
-        }
-    }
-
-    LyricsDocument {
-        sync_level: doc.sync_level,
         provider: if doc.provider.contains("Whisper") {
             doc.provider.clone()
         } else {
@@ -914,40 +927,84 @@ mod tests {
     }
 
     #[test]
-    fn whisper_aligner_retimes_non_uniform_drift_and_plain_lyrics() {
-        let words = mk_whisper_from_lines(&[
-            (10_000, "First verse line one"),
-            (15_000, "First verse line two"),
-            (20_000, "First verse line three"),
-            (32_500, "Second verse after bridge"),
-            (37_500, "Second verse keeps rolling"),
-            (42_500, "Final chorus into outro"),
+    fn whisper_aligner_preserves_synced_lyrics_against_noisy_outliers() {
+        // Simulates Bunga Maaf scenario: 9 lines closely aligned (~0ms) + 2 noisy Whisper outliers
+        // (-1950ms on a 1-word line and +790ms later). Synced lyrics must NEVER be warped per-line.
+        let mut words = mk_whisper_from_lines(&[
+            (10_000, "Hai masihkah luka itu"),
+            (15_000, "Ada di sana yang ku"),
+            (18_050, "Tinggalkan"), // -1950ms noisy early outlier vs 20_000
+            (25_000, "Saat kita masih bersama"),
+            (30_000, "Kini waktu terasa berbeda"),
+            (35_000, "Tanpa hadirmu di sini"),
+            (40_000, "Andai angin mengulang masa"),
+            (44_210, "Sebuah masa yang telah usang"), // +790ms outlier vs 45_000
+            (50_000, "Kan ku telan isi bumi"),
+            (55_000, "Terima bunga maafku ini"),
         ]);
+        // Ensure monotonic Whisper timestamps
+        words.sort_by_key(|w| w.start_ms);
 
-        // Non-uniform drift: verse 1 is +150ms, verse 2 is +2500ms late
-        let doc_drift = mk_doc(&[
-            (10_150, 14_000, "First verse line one"),
-            (15_150, 19_000, "First verse line two"),
-            (20_150, 24_000, "First verse line three"),
-            (35_000, 39_000, "Second verse after bridge"),
-            (40_000, 44_000, "Second verse keeps rolling"),
-            (45_000, 49_000, "Final chorus into outro"),
-        ]);
-        let res_drift = align_lyrics_with_whisper_words(&doc_drift, &words);
-        assert_eq!(res_drift.origin, AutoSyncOrigin::WhisperRetimed);
-        let retimed = res_drift.retimed_doc.expect("expected retimed doc");
-        assert!((retimed.lines[0].start_ms as i64 - 10_000).abs() <= 100);
-        assert!((retimed.lines[3].start_ms as i64 - 32_500).abs() <= 100);
+        let lines_spec: &[(u64, &str)] = &[
+            (10_000, "Hai masihkah luka itu"),
+            (15_000, "Ada di sana yang ku"),
+            (20_000, "Tinggalkan"),
+            (25_000, "Saat kita masih bersama"),
+            (30_000, "Kini waktu terasa berbeda"),
+            (35_000, "Tanpa hadirmu di sini"),
+            (40_000, "Andai angin mengulang masa"),
+            (45_000, "Sebuah masa yang telah usang"),
+            (50_000, "Kan ku telan isi bumi"),
+            (55_000, "Terima bunga maafku ini"),
+        ];
 
-        // Plain lyrics -> upgraded to SyncLevel::Line
-        let mut doc_plain = doc_drift;
-        doc_plain.sync_level = SyncLevel::Plain;
-        let res_plain = align_lyrics_with_whisper_words(&doc_plain, &words);
+        let mut doc = LyricsDocument {
+            sync_level: SyncLevel::Word,
+            provider: "Apple Music".to_string(),
+            lines: lines_spec
+                .iter()
+                .map(|&(start, txt)| {
+                    let mut t = start;
+                    let w_vec = txt
+                        .split_whitespace()
+                        .map(|w| {
+                            let lw = crate::model::LyricWord {
+                                start_ms: t,
+                                end_ms: t + 280,
+                                text: format!("{w} "),
+                            };
+                            t += 320;
+                            lw
+                        })
+                        .collect();
+                    LyricLine {
+                        start_ms: start,
+                        end_ms: start + 4_000,
+                        text: txt.to_string(),
+                        romanized: None,
+                        is_background: false,
+                        words: w_vec,
+                    }
+                })
+                .collect(),
+        };
+
+        let res = align_lyrics_with_whisper_words(&doc, &words);
+        assert_eq!(res.origin, AutoSyncOrigin::AlreadyAligned);
+        assert_eq!(res.offset_ms, 0);
+        assert!(res.retimed_doc.is_none());
+
+        // Plain lyrics -> still upgraded to SyncLevel::Line cleanly
+        doc.sync_level = SyncLevel::Plain;
+        for l in &mut doc.lines {
+            l.words.clear();
+        }
+        let res_plain = align_lyrics_with_whisper_words(&doc, &words);
         assert_eq!(res_plain.origin, AutoSyncOrigin::WhisperRetimed);
         let plain_synced = res_plain.retimed_doc.expect("expected plain->synced doc");
         assert_eq!(plain_synced.sync_level, SyncLevel::Line);
-        assert!((plain_synced.lines[0].start_ms as i64 - 10_000).abs() <= 100);
-        assert!((plain_synced.lines[5].start_ms as i64 - 42_500).abs() <= 100);
+        assert!((plain_synced.lines[0].start_ms as i64 - 10_000).abs() <= 150);
+        assert!((plain_synced.lines[9].start_ms as i64 - 55_000).abs() <= 150);
     }
 
     #[tokio::test]
